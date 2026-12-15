@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "taichu-kernel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "GPL-2.0-only OR LicenseRef-Hyper1-Commercial"
+repository = "https://github.com/simonFelix-Ai/taichu-vmm"
+description = "Bare-metal AArch64 EL2 Type-1 Hypervisor kernel binary for Taichu"
+
+[features]
+default = []
+dual-os = []
+rk3588 = ["taichu-arch/rk3588"]
+rk3588-qual = ["rk3588", "dual-os"]
+rk3588-workloads = ["rk3588-qual"]
+
+[dependencies]
+taichu-arch = { path = "../taichu-arch" }
+taichu-config = { path = "../taichu-config", default-features = false }
+taichu-core = { path = "../taichu-core" }
+
+[build-dependencies]
+taichu-config = { path = "../taichu-config" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

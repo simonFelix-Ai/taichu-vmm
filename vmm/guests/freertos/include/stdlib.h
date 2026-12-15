@@ -1,0 +1,6 @@
+#ifndef FREERTOS_FREESTANDING_STDLIB_H
+#define FREERTOS_FREESTANDING_STDLIB_H
+
+#include <stddef.h>
+
+#endif

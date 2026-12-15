@@ -1,0 +1,1180 @@
+// SPDX-License-Identifier: GPL-2.0-only OR LicenseRef-Hyper1-Commercial
+// Copyright (c) 2026 Hyper-1 Project Contributors
+
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::scenarios::{compute_free_ram_spans, subtract_span};
+use crate::schema::{
+    format_bdf, parse_bdf, GicVersion, HyperSystemConfig, MemoryRegion, SysRegAcl,
+    ValidationReport, GIC_MAX_INTID, GIC_PPI_BASE, GIC_SPI_BASE, PAGE_SIZE_4K,
+};
+use crate::validator::validate_config;
+
+/// Summary of automatic conflict resolutions performed by [`auto_fix_config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
+pub struct AutoFixReport {
+    pub fixed_count: usize,
+    pub actions: Vec<String>,
+    pub validation_after: ValidationReport,
+}
+
+#[inline]
+fn align_up_checked(val: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    val.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+#[inline]
+fn align_up_4k_checked(val: u64) -> Option<u64> {
+    align_up_checked(val, PAGE_SIZE_4K)
+}
+
+#[inline]
+fn align_down_4k(val: u64) -> u64 {
+    val & !(PAGE_SIZE_4K - 1)
+}
+
+#[inline]
+fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+fn find_free_span(free: &mut Vec<(u64, u64)>, size: u64, preferred_align: u64) -> Option<u64> {
+    for align in [preferred_align, PAGE_SIZE_4K] {
+        for idx in 0..free.len() {
+            let (s, e) = free[idx];
+            let Some(aligned) = align_up_checked(s, align) else {
+                continue;
+            };
+            if aligned < e && (e - aligned) >= size {
+                let end = aligned.checked_add(size)?;
+                subtract_span(free, aligned, end);
+                return Some(aligned);
+            }
+        }
+    }
+    None
+}
+
+/// Finds a 4 KiB-aligned address `addr` such that `[addr, addr + size)` does not overflow `u64`
+/// and does not overlap any interval in `occupied`. Returns `None` only if `size` is so large
+/// that no non-overflowing gap exists in the 64-bit address space.
+fn find_non_overlapping_addr(occupied: &[(u64, u64)], start_hint: u64, size: u64) -> Option<u64> {
+    let mut sorted: Vec<(u64, u64)> = occupied.to_vec();
+    sorted.sort_unstable();
+
+    let search_from = |mut cand: u64| -> Option<u64> {
+        loop {
+            let end = cand.checked_add(size)?;
+            let mut advanced = false;
+            for &(s, e) in &sorted {
+                if s >= end {
+                    break;
+                }
+                if overlaps(cand, end, s, e) {
+                    cand = align_up_4k_checked(e)?;
+                    advanced = true;
+                    break;
+                }
+            }
+            if !advanced {
+                return Some(cand);
+            }
+        }
+    };
+
+    let hint = align_down_4k(start_hint);
+    if let Some(addr) = search_from(hint) {
+        return Some(addr);
+    }
+    if hint != PAGE_SIZE_4K {
+        return search_from(PAGE_SIZE_4K);
+    }
+    None
+}
+
+/// Automatically resolves alignment, PA/IPA overlap, CPU core exclusivity, physical IRQ,
+/// passthrough MMIO, IVSHMEM, BDF, and CRU/PMUCRU ACL conflicts in-place, then re-validates.
+pub fn auto_fix_config(cfg: &mut HyperSystemConfig) -> AutoFixReport {
+    let mut actions = Vec::new();
+
+    // 0. Ensure valid platform basics (CPUs, RAM, GIC, Timer, UART, SMMU, PCI, vdev_bus)
+    fix_platform_basics(cfg, &mut actions);
+
+    // 1. Unique VM names & IDs & priority bounds
+    fix_vm_identities(cfg, &mut actions);
+
+    // 2. Align all regions (hypervisor reserved, VM RAM, MMIO, IVSHMEM) to 4 KiB & guard overflows
+    fix_alignments(cfg, &mut actions);
+
+    // 3. Fix CPU affinity count mismatches, out-of-range cores, and cross-VM collisions
+    fix_cpus(cfg, &mut actions);
+
+    // 4. Relocate overlapping PA regions (hypervisor reserved + VM RAM + explicit IVSHMEM)
+    fix_physical_memory(cfg, &mut actions);
+
+    // 5. Fix passthrough MMIO PA overlaps across VMs
+    fix_passthrough_mmio(cfg, &mut actions);
+
+    // 6. Fix intra-VM guest IPA overlaps (RAM + passthrough MMIO)
+    fix_guest_ipas(cfg, &mut actions);
+
+    // 7. Reassign invalid/conflicting physical SPI IRQs
+    fix_irqs(cfg, &mut actions);
+
+    // 8. Fix IVSHMEM duplicate names, unknown/duplicate VM peers, and physical/virtual BDF collisions
+    fix_ivshmem_and_bdfs(cfg, &mut actions);
+
+    // 9. Fix invalid CRU/PMUCRU register ACL masks
+    fix_sys_reg_acls(cfg, &mut actions);
+
+    let validation_after = validate_config(cfg);
+    AutoFixReport {
+        fixed_count: actions.len(),
+        actions,
+        validation_after,
+    }
+}
+
+fn fix_range_overflow(
+    base: &mut u64,
+    size: &mut u64,
+    default_base: u64,
+    default_size: u64,
+    label: &str,
+    actions: &mut Vec<String>,
+) {
+    if *size > 0 && base.checked_add(*size).is_none() {
+        let clamped = align_down_4k(u64::MAX - *base);
+        if clamped >= PAGE_SIZE_4K {
+            actions.push(format!(
+                "Clamped overflowing '{label}' size 0x{:x} -> 0x{clamped:x}",
+                *size
+            ));
+            *size = clamped;
+        } else {
+            actions.push(format!(
+                "Reset overflowing '{label}' (0x{:x}, 0x{:x}) -> (0x{default_base:x}, 0x{default_size:x})",
+                *base, *size
+            ));
+            *base = default_base;
+            *size = default_size;
+        }
+    }
+}
+
+fn fix_platform_basics(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let p = &mut cfg.platform;
+    if p.cpu_count == 0 {
+        p.cpu_count = 1;
+        actions.push("Set platform.cpu_count from 0 to 1".to_string());
+    }
+
+    for (idx, ram) in p.ram_regions.iter_mut().enumerate() {
+        if ram.size == 0 {
+            ram.size = 0x0400_0000;
+            actions.push(format!(
+                "Set zero-sized platform.ram_regions[{idx}] size to 64 MiB"
+            ));
+        }
+        fix_range_overflow(
+            &mut ram.host_pa,
+            &mut ram.size,
+            0x4000_0000,
+            0x4000_0000,
+            &format!("platform.ram_regions[{idx}]"),
+            actions,
+        );
+    }
+
+    let gic = &mut p.gic;
+    if gic.gicd_base == 0 || gic.gicd_size == 0 {
+        if gic.gicd_base == 0 {
+            gic.gicd_base = 0x0800_0000;
+        }
+        if gic.gicd_size == 0 {
+            gic.gicd_size = 0x1_0000;
+        }
+        actions.push(format!(
+            "Populated missing GICD range (0x{:x}, 0x{:x})",
+            gic.gicd_base, gic.gicd_size
+        ));
+    }
+    if matches!(gic.version, GicVersion::V3 | GicVersion::V4)
+        && (gic.gicr_base == 0 || gic.gicr_size == 0)
+    {
+        if gic.gicr_base == 0 {
+            gic.gicr_base = 0x080a_0000;
+        }
+        if gic.gicr_size == 0 {
+            gic.gicr_size = 0xf6_0000;
+        }
+        actions.push(format!(
+            "Populated missing GICv3 GICR range (0x{:x}, 0x{:x})",
+            gic.gicr_base, gic.gicr_size
+        ));
+    }
+    fix_range_overflow(
+        &mut gic.gicd_base,
+        &mut gic.gicd_size,
+        0x0800_0000,
+        0x1_0000,
+        "platform.gic.gicd",
+        actions,
+    );
+    fix_range_overflow(
+        &mut gic.gicr_base,
+        &mut gic.gicr_size,
+        0x080a_0000,
+        0xf6_0000,
+        "platform.gic.gicr",
+        actions,
+    );
+    fix_range_overflow(
+        &mut gic.gits_base,
+        &mut gic.gits_size,
+        0x0808_0000,
+        0x2_0000,
+        "platform.gic.gits",
+        actions,
+    );
+    fix_range_overflow(
+        &mut gic.gicc_base,
+        &mut gic.gicc_size,
+        0x0142_0000,
+        0x2_0000,
+        "platform.gic.gicc",
+        actions,
+    );
+    fix_range_overflow(
+        &mut gic.gich_base,
+        &mut gic.gich_size,
+        0x0144_0000,
+        0x2_0000,
+        "platform.gic.gich",
+        actions,
+    );
+    fix_range_overflow(
+        &mut gic.gicv_base,
+        &mut gic.gicv_size,
+        0x0146_0000,
+        0x2_0000,
+        "platform.gic.gicv",
+        actions,
+    );
+
+    if gic.max_spi_irq > GIC_MAX_INTID {
+        gic.max_spi_irq = GIC_MAX_INTID;
+        actions.push(format!(
+            "Clamped platform.gic.max_spi_irq to {GIC_MAX_INTID}"
+        ));
+    } else if gic.max_spi_irq < GIC_SPI_BASE {
+        let old = gic.max_spi_irq;
+        gic.max_spi_irq = 255;
+        actions.push(format!(
+            "Raised platform.gic.max_spi_irq from {old} to 255 (>= {GIC_SPI_BASE})"
+        ));
+    }
+
+    if !(GIC_PPI_BASE..GIC_SPI_BASE).contains(&gic.maintenance_irq) {
+        let old = gic.maintenance_irq;
+        gic.maintenance_irq = 25;
+        actions.push(format!(
+            "Reset invalid platform.gic.maintenance_irq {old} -> 25"
+        ));
+    }
+
+    for (field, slot, default_ppi) in [
+        ("phys_secure", &mut p.timer.phys_secure, 29u32),
+        ("phys_nonsecure", &mut p.timer.phys_nonsecure, 30u32),
+        ("virt", &mut p.timer.virt, 27u32),
+        ("hyp", &mut p.timer.hyp, 26u32),
+    ] {
+        if !(GIC_PPI_BASE..GIC_SPI_BASE).contains(slot) {
+            let old = *slot;
+            *slot = default_ppi;
+            actions.push(format!(
+                "Reset invalid platform.timer.{field} PPI {old} -> {default_ppi}"
+            ));
+        }
+    }
+
+    fix_range_overflow(
+        &mut p.uart.base_addr,
+        &mut p.uart.size,
+        0x0900_0000,
+        PAGE_SIZE_4K,
+        "platform.uart",
+        actions,
+    );
+
+    if let Some(smmu) = &mut p.smmu {
+        if smmu.size == 0 {
+            smmu.size = 0x2_0000;
+            actions.push("Set zero-sized platform.smmu size to 0x20000".to_string());
+        }
+        fix_range_overflow(
+            &mut smmu.base_addr,
+            &mut smmu.size,
+            0x0905_0000,
+            0x2_0000,
+            "platform.smmu",
+            actions,
+        );
+    }
+
+    for (idx, pr) in p.pci_ranges.iter_mut().enumerate() {
+        if pr.bus_start > pr.bus_end {
+            core::mem::swap(&mut pr.bus_start, &mut pr.bus_end);
+            actions.push(format!(
+                "Swapped inverted PCI bus range on platform.pci_ranges[{idx}] to {}..={}",
+                pr.bus_start, pr.bus_end
+            ));
+        }
+        fix_range_overflow(
+            &mut pr.cfg_base,
+            &mut pr.cfg_size,
+            0x3_c080_0000,
+            0x40_0000,
+            &format!("platform.pci_ranges[{idx}].cfg"),
+            actions,
+        );
+        fix_range_overflow(
+            &mut pr.apb_base,
+            &mut pr.apb_size,
+            0xfe28_0000,
+            0x1_0000,
+            &format!("platform.pci_ranges[{idx}].apb"),
+            actions,
+        );
+        for (bar_idx, bar) in pr.bar_spaces.iter_mut().enumerate() {
+            if bar.size == 0 {
+                bar.size = PAGE_SIZE_4K;
+                actions.push(format!(
+                    "Set zero-sized PCI BAR platform.pci_ranges[{idx}].bar_spaces[{bar_idx}] to 4 KiB"
+                ));
+            }
+            fix_range_overflow(
+                &mut bar.host_pa,
+                &mut bar.size,
+                0x3_8000_0000,
+                0x10_0000,
+                &format!("platform.pci_ranges[{idx}].bar_spaces[{bar_idx}]"),
+                actions,
+            );
+        }
+    }
+
+    fix_range_overflow(
+        &mut p.vdev_bus_base,
+        &mut p.vdev_bus_size,
+        0x50_0000_0000,
+        0x1_0000_0000,
+        "platform.vdev_bus",
+        actions,
+    );
+}
+
+fn fix_vm_identities(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    for idx in 0..cfg.vms.len() {
+        if cfg.vms[idx].name.trim().is_empty() || !seen_names.insert(cfg.vms[idx].name.clone()) {
+            let new_name = {
+                let first = format!("vm-{idx}-fixed");
+                if !seen_names.contains(&first) {
+                    first
+                } else {
+                    let mut suffix = 1usize;
+                    loop {
+                        let cand = format!("vm-{idx}-fixed-{suffix}");
+                        if !seen_names.contains(&cand) {
+                            break cand;
+                        }
+                        suffix += 1;
+                    }
+                }
+            };
+            let old = cfg.vms[idx].name.clone();
+            cfg.vms[idx].name = new_name.clone();
+            seen_names.insert(new_name.clone());
+            actions.push(format!("Renamed VM[{idx}] '{old}' -> '{new_name}'"));
+        }
+        if !seen_ids.insert(cfg.vms[idx].id) {
+            let next_id = (0u16..=u16::MAX)
+                .find(|id| !seen_ids.contains(id))
+                .unwrap_or(0);
+            let old_id = cfg.vms[idx].id;
+            cfg.vms[idx].id = next_id;
+            seen_ids.insert(next_id);
+            actions.push(format!(
+                "Reassigned duplicate VM '{}' id {old_id} -> {next_id}",
+                cfg.vms[idx].name
+            ));
+        }
+        if cfg.vms[idx].priority >= 255 {
+            cfg.vms[idx].priority = 254;
+            actions.push(format!(
+                "Clamped VM '{}' priority to 254 (255 reserved for idle)",
+                cfg.vms[idx].name
+            ));
+        }
+    }
+}
+
+fn align_region(reg: &mut MemoryRegion, label: &str, actions: &mut Vec<String>) {
+    if reg.size == 0 {
+        reg.size = PAGE_SIZE_4K;
+        actions.push(format!("Set zero-sized region '{label}' size to 4 KiB"));
+    } else if reg.size % PAGE_SIZE_4K != 0 {
+        let aligned = align_up_4k_checked(reg.size).unwrap_or_else(|| align_down_4k(reg.size));
+        actions.push(format!(
+            "Aligned '{label}' size 0x{:x} -> 0x{aligned:x}",
+            reg.size
+        ));
+        reg.size = aligned;
+    }
+    if reg.host_pa % PAGE_SIZE_4K != 0 {
+        let aligned = align_down_4k(reg.host_pa);
+        actions.push(format!(
+            "Aligned '{label}' host_pa 0x{:x} -> 0x{aligned:x}",
+            reg.host_pa
+        ));
+        reg.host_pa = aligned;
+    }
+    if reg.guest_ipa % PAGE_SIZE_4K != 0 {
+        let aligned = align_down_4k(reg.guest_ipa);
+        actions.push(format!(
+            "Aligned '{label}' guest_ipa 0x{:x} -> 0x{aligned:x}",
+            reg.guest_ipa
+        ));
+        reg.guest_ipa = aligned;
+    }
+    // Guard against u64 overflow in host_pa + size or guest_ipa + size.
+    if reg.host_end().is_none() {
+        let old_pa = reg.host_pa;
+        let old_sz = reg.size;
+        if reg.size <= (u64::MAX / 2) {
+            reg.host_pa = 0x4000_0000;
+            actions.push(format!(
+                "Reset overflowing '{label}' host_pa 0x{old_pa:x} -> 0x{:x}",
+                reg.host_pa
+            ));
+        } else {
+            reg.size = PAGE_SIZE_4K;
+            if reg.host_end().is_none() {
+                reg.host_pa = 0x4000_0000;
+            }
+            actions.push(format!(
+                "Clamped overflowing '{label}' size 0x{old_sz:x} -> 0x{:x} (host_pa=0x{:x})",
+                reg.size, reg.host_pa
+            ));
+        }
+    }
+    if reg.guest_end().is_none() {
+        let old_ipa = reg.guest_ipa;
+        let old_sz = reg.size;
+        if reg.size <= (u64::MAX / 2) {
+            reg.guest_ipa = 0x4000_0000;
+            actions.push(format!(
+                "Reset overflowing '{label}' guest_ipa 0x{old_ipa:x} -> 0x{:x}",
+                reg.guest_ipa
+            ));
+        } else {
+            reg.size = PAGE_SIZE_4K;
+            if reg.guest_end().is_none() {
+                reg.guest_ipa = 0x4000_0000;
+            }
+            actions.push(format!(
+                "Clamped overflowing '{label}' size 0x{old_sz:x} -> 0x{:x} (guest_ipa=0x{:x})",
+                reg.size, reg.guest_ipa
+            ));
+        }
+    }
+}
+
+fn fix_alignments(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    for (i, reg) in cfg.hypervisor_reserved_ram.iter_mut().enumerate() {
+        let lbl = format!("hypervisor_reserved_ram[{i}]");
+        align_region(reg, &lbl, actions);
+    }
+    for vm in &mut cfg.vms {
+        let vm_name = vm.name.clone();
+        for reg in &mut vm.memory {
+            let lbl = format!("{vm_name}:{}", reg.name);
+            align_region(reg, &lbl, actions);
+        }
+        for dev in &mut vm.passthrough_devices {
+            for mmio in &mut dev.mmio_regions {
+                let lbl = format!("{vm_name}:{}:{}", dev.name, mmio.name);
+                align_region(mmio, &lbl, actions);
+            }
+        }
+    }
+    for ch in &mut cfg.ivshmem_channels {
+        if ch.size == 0 {
+            ch.size = PAGE_SIZE_4K;
+            actions.push(format!("Set IVSHMEM '{}' size to 4 KiB", ch.name));
+        } else if ch.size % PAGE_SIZE_4K != 0 {
+            let aligned = align_up_4k_checked(ch.size).unwrap_or_else(|| align_down_4k(ch.size));
+            actions.push(format!(
+                "Aligned IVSHMEM '{}' size 0x{:x} -> 0x{aligned:x}",
+                ch.name, ch.size
+            ));
+            ch.size = aligned;
+        }
+        if ch.phys_addr != 0 && ch.phys_addr % PAGE_SIZE_4K != 0 {
+            let aligned = align_down_4k(ch.phys_addr);
+            actions.push(format!(
+                "Aligned IVSHMEM '{}' phys_addr 0x{:x} -> 0x{aligned:x}",
+                ch.name, ch.phys_addr
+            ));
+            ch.phys_addr = aligned;
+        }
+        if ch.phys_addr != 0 && ch.phys_addr.checked_add(ch.size).is_none() {
+            let old_pa = ch.phys_addr;
+            let old_sz = ch.size;
+            if ch.size > (u64::MAX / 2) {
+                ch.size = PAGE_SIZE_4K;
+            }
+            ch.phys_addr = 0; // auto-placed or relocated cleanly
+            actions.push(format!(
+                "Cleared overflowing IVSHMEM '{}' range (0x{old_pa:x}, 0x{old_sz:x}) -> (0x0, 0x{:x})",
+                ch.name, ch.size
+            ));
+        }
+    }
+}
+
+fn fix_cpus(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let total_cores = cfg.platform.cpu_count;
+    let mut used_exclusive = BTreeSet::<u32>::new();
+
+    for vm in &mut cfg.vms {
+        if vm.vcpu_count == 0 {
+            vm.vcpu_count = 1;
+            actions.push(format!("Set VM '{}' vcpu_count from 0 to 1", vm.name));
+        } else if vm.vcpu_count > total_cores {
+            let old = vm.vcpu_count;
+            vm.vcpu_count = total_cores;
+            actions.push(format!(
+                "Clamped VM '{}' vcpu_count from {old} to {total_cores} physical cores",
+                vm.name
+            ));
+        }
+
+        let mut new_aff = Vec::with_capacity(vm.vcpu_count as usize);
+        let mut local_used = BTreeSet::<u32>::new();
+
+        for i in 0..(vm.vcpu_count as usize) {
+            let orig = vm.vcpu_affinity.get(i).copied();
+            let valid_orig = orig.filter(|&c| {
+                c < total_cores
+                    && !local_used.contains(&c)
+                    && (!vm.exclusive_cpus || !used_exclusive.contains(&c))
+            });
+
+            if let Some(c) = valid_orig {
+                local_used.insert(c);
+                if vm.exclusive_cpus {
+                    used_exclusive.insert(c);
+                }
+                new_aff.push(c);
+            } else if let Some(free_c) =
+                (0..total_cores).find(|c| !local_used.contains(c) && !used_exclusive.contains(c))
+            {
+                local_used.insert(free_c);
+                if vm.exclusive_cpus {
+                    used_exclusive.insert(free_c);
+                }
+                new_aff.push(free_c);
+                actions.push(format!(
+                    "Reassigned VM '{}' vCPU {i} core {:?} -> free core {free_c}",
+                    vm.name, orig
+                ));
+            } else if let Some(shared_c) = (0..total_cores).find(|c| !local_used.contains(c)) {
+                vm.exclusive_cpus = false;
+                local_used.insert(shared_c);
+                new_aff.push(shared_c);
+                actions.push(format!(
+                    "Assigned VM '{}' vCPU {i} to shared core {shared_c} (exclusive_cpus=false)",
+                    vm.name
+                ));
+            } else {
+                vm.vcpu_count = new_aff.len().max(1) as u32;
+                actions.push(format!(
+                    "Clamped VM '{}' vcpu_count to {} to fit {total_cores} physical cores",
+                    vm.name, vm.vcpu_count
+                ));
+                break;
+            }
+        }
+
+        if vm.vcpu_affinity != new_aff {
+            if vm.vcpu_affinity.len() != new_aff.len() {
+                actions.push(format!(
+                    "Synchronized VM '{}' vcpu_affinity length to vcpu_count={}",
+                    vm.name, vm.vcpu_count
+                ));
+            }
+            vm.vcpu_affinity = new_aff;
+        }
+    }
+
+    // Ensure no previously exclusive VM collides with a newly non-exclusive VM on the same core
+    let mut core_is_shared = BTreeSet::<u32>::new();
+    let mut seen_any = BTreeSet::<u32>::new();
+    for vm in &cfg.vms {
+        for &c in &vm.vcpu_affinity {
+            if !seen_any.insert(c) {
+                core_is_shared.insert(c);
+            }
+        }
+    }
+    for vm in &mut cfg.vms {
+        if vm.exclusive_cpus && vm.vcpu_affinity.iter().any(|c| core_is_shared.contains(c)) {
+            vm.exclusive_cpus = false;
+            actions.push(format!(
+                "Disabled exclusive_cpus on VM '{}' due to shared physical core",
+                vm.name
+            ));
+        }
+    }
+}
+
+fn place_non_overlapping(
+    occupied: &mut Vec<(u64, u64)>,
+    free_ram: Option<&mut Vec<(u64, u64)>>,
+    preferred_align: u64,
+    start_hint: u64,
+    size: &mut u64,
+) -> u64 {
+    if let Some(free) = free_ram {
+        if let Some(pa) = find_free_span(free, *size, preferred_align) {
+            occupied.push((pa, pa + *size));
+            return pa;
+        }
+    }
+    if let Some(pa) = find_non_overlapping_addr(occupied, start_hint, *size) {
+        occupied.push((pa, pa + *size));
+        return pa;
+    }
+    // Pathological huge size that cannot fit anywhere without overflowing u64 -> clamp to 4 KiB.
+    *size = PAGE_SIZE_4K;
+    let pa = find_non_overlapping_addr(occupied, PAGE_SIZE_4K, *size).unwrap_or(PAGE_SIZE_4K);
+    occupied.push((pa, pa + *size));
+    pa
+}
+
+fn fix_physical_memory(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let mut occupied: Vec<(u64, u64)> = Vec::new();
+
+    // First resolve any internal overlaps among hypervisor_reserved_ram regions.
+    for (idx, reg) in cfg.hypervisor_reserved_ram.iter_mut().enumerate() {
+        let has_conflict = match reg.host_end() {
+            Some(end) => occupied
+                .iter()
+                .any(|&(s, e)| overlaps(reg.host_pa, end, s, e)),
+            None => true,
+        };
+        if has_conflict {
+            let old_pa = reg.host_pa;
+            let new_pa =
+                place_non_overlapping(&mut occupied, None, PAGE_SIZE_4K, old_pa, &mut reg.size);
+            reg.host_pa = new_pa;
+            actions.push(format!(
+                "Relocated overlapping hypervisor_reserved_ram[{idx}] '{}' host_pa 0x{old_pa:x} -> 0x{new_pa:x}",
+                reg.name
+            ));
+        } else if let Some(end) = reg.host_end() {
+            occupied.push((reg.host_pa, end));
+        }
+    }
+
+    let mut free_ram =
+        compute_free_ram_spans(&cfg.platform.ram_regions, &cfg.hypervisor_reserved_ram);
+
+    for vm in &mut cfg.vms {
+        for reg in &mut vm.memory {
+            let pa_end = reg.host_end();
+            let has_pa_conflict = match pa_end {
+                Some(end) => occupied
+                    .iter()
+                    .any(|&(s, e)| overlaps(reg.host_pa, end, s, e)),
+                None => true,
+            };
+            let in_platform = pa_end.is_some_and(|end| {
+                cfg.platform.ram_regions.is_empty()
+                    || cfg.platform.ram_regions.iter().any(|ram| {
+                        ram.host_end()
+                            .is_some_and(|re| reg.host_pa >= ram.host_pa && end <= re)
+                    })
+            });
+
+            if !has_pa_conflict && in_platform {
+                let end = pa_end.unwrap();
+                occupied.push((reg.host_pa, end));
+                subtract_span(&mut free_ram, reg.host_pa, end);
+            } else {
+                let old_pa = reg.host_pa;
+                let new_pa = place_non_overlapping(
+                    &mut occupied,
+                    Some(&mut free_ram),
+                    0x0020_0000,
+                    old_pa,
+                    &mut reg.size,
+                );
+                actions.push(format!(
+                    "Relocated VM '{}' RAM '{}' host_pa 0x{old_pa:x} -> 0x{new_pa:x} (size=0x{:x})",
+                    vm.name, reg.name, reg.size
+                ));
+                if reg.guest_ipa == old_pa {
+                    vm.one_to_one_map = false;
+                }
+                reg.host_pa = new_pa;
+            }
+        }
+    }
+
+    for ch in &mut cfg.ivshmem_channels {
+        if ch.phys_addr == 0 {
+            continue;
+        }
+        let ch_end = ch.phys_addr.checked_add(ch.size);
+        let has_pa_conflict = match ch_end {
+            Some(end) => occupied
+                .iter()
+                .any(|&(s, e)| overlaps(ch.phys_addr, end, s, e)),
+            None => true,
+        };
+        if !has_pa_conflict {
+            let end = ch_end.unwrap();
+            occupied.push((ch.phys_addr, end));
+            subtract_span(&mut free_ram, ch.phys_addr, end);
+        } else {
+            let old_pa = ch.phys_addr;
+            let new_pa = place_non_overlapping(
+                &mut occupied,
+                Some(&mut free_ram),
+                PAGE_SIZE_4K,
+                old_pa,
+                &mut ch.size,
+            );
+            actions.push(format!(
+                "Relocated IVSHMEM '{}' phys_addr 0x{old_pa:x} -> 0x{new_pa:x}",
+                ch.name
+            ));
+            ch.phys_addr = new_pa;
+        }
+    }
+}
+
+fn fix_passthrough_mmio(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let mut occupied: Vec<(u64, u64)> = Vec::new();
+    for vm in &mut cfg.vms {
+        for dev in &mut vm.passthrough_devices {
+            for mmio in &mut dev.mmio_regions {
+                let has_conflict = match mmio.host_end() {
+                    Some(end) => occupied
+                        .iter()
+                        .any(|&(s, e)| overlaps(mmio.host_pa, end, s, e)),
+                    None => true,
+                };
+                if has_conflict {
+                    let old_pa = mmio.host_pa;
+                    let new_pa = place_non_overlapping(
+                        &mut occupied,
+                        None,
+                        PAGE_SIZE_4K,
+                        old_pa,
+                        &mut mmio.size,
+                    );
+                    actions.push(format!(
+                        "Relocated VM '{}' device '{}' MMIO PA 0x{old_pa:x} -> 0x{new_pa:x}",
+                        vm.name, dev.name
+                    ));
+                    mmio.host_pa = new_pa;
+                } else if let Some(end) = mmio.host_end() {
+                    occupied.push((mmio.host_pa, end));
+                }
+            }
+        }
+    }
+}
+
+fn fix_guest_ipas(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    for vm in &mut cfg.vms {
+        let mut occupied: Vec<(u64, u64)> = Vec::new();
+        for reg in &mut vm.memory {
+            let has_conflict = match reg.guest_end() {
+                Some(end) => occupied
+                    .iter()
+                    .any(|&(s, e)| overlaps(reg.guest_ipa, end, s, e)),
+                None => true,
+            };
+            if has_conflict {
+                let old_ipa = reg.guest_ipa;
+                let new_ipa = place_non_overlapping(
+                    &mut occupied,
+                    None,
+                    PAGE_SIZE_4K,
+                    old_ipa,
+                    &mut reg.size,
+                );
+                actions.push(format!(
+                    "Relocated VM '{}' RAM '{}' guest_ipa 0x{old_ipa:x} -> 0x{new_ipa:x}",
+                    vm.name, reg.name
+                ));
+                reg.guest_ipa = new_ipa;
+                vm.one_to_one_map = false;
+            } else if let Some(end) = reg.guest_end() {
+                occupied.push((reg.guest_ipa, end));
+            }
+        }
+
+        for dev in &mut vm.passthrough_devices {
+            for mmio in &mut dev.mmio_regions {
+                let has_conflict = match mmio.guest_end() {
+                    Some(end) => occupied
+                        .iter()
+                        .any(|&(s, e)| overlaps(mmio.guest_ipa, end, s, e)),
+                    None => true,
+                };
+                if has_conflict {
+                    let old_ipa = mmio.guest_ipa;
+                    let new_ipa = place_non_overlapping(
+                        &mut occupied,
+                        None,
+                        PAGE_SIZE_4K,
+                        old_ipa,
+                        &mut mmio.size,
+                    );
+                    actions.push(format!(
+                        "Relocated VM '{}' device '{}' MMIO guest_ipa 0x{old_ipa:x} -> 0x{new_ipa:x}",
+                        vm.name, dev.name
+                    ));
+                    mmio.guest_ipa = new_ipa;
+                    vm.one_to_one_map = false;
+                } else if let Some(end) = mmio.guest_end() {
+                    occupied.push((mmio.guest_ipa, end));
+                }
+            }
+        }
+    }
+}
+
+fn alloc_free_irq(
+    used: &mut BTreeSet<u32>,
+    max_spi_irq: &mut u32,
+    actions: &mut Vec<String>,
+) -> Option<u32> {
+    if let Some(free) = (GIC_SPI_BASE..=*max_spi_irq).find(|i| !used.contains(i)) {
+        used.insert(free);
+        return Some(free);
+    }
+    if *max_spi_irq < GIC_MAX_INTID {
+        if let Some(free) = ((*max_spi_irq + 1)..=GIC_MAX_INTID).find(|i| !used.contains(i)) {
+            let old_max = *max_spi_irq;
+            *max_spi_irq = GIC_MAX_INTID;
+            actions.push(format!(
+                "Expanded platform.gic.max_spi_irq {old_max} -> {GIC_MAX_INTID} to accommodate SPI {free}"
+            ));
+            used.insert(free);
+            return Some(free);
+        }
+    }
+    None
+}
+
+fn fix_irq_vec(
+    irqs: &mut Vec<u32>,
+    used: &mut BTreeSet<u32>,
+    max_spi_irq: &mut u32,
+    scope: &str,
+    actions: &mut Vec<String>,
+) {
+    let mut kept = Vec::with_capacity(irqs.len());
+    for &irq in irqs.iter() {
+        if (GIC_SPI_BASE..=*max_spi_irq).contains(&irq) && used.insert(irq) {
+            kept.push(irq);
+        } else if let Some(new_irq) = alloc_free_irq(used, max_spi_irq, actions) {
+            kept.push(new_irq);
+            actions.push(format!("Reassigned {scope} IRQ {irq} -> {new_irq}"));
+        } else {
+            actions.push(format!(
+                "Removed unallocatable conflicting {scope} IRQ {irq} (all GIC SPIs exhausted)"
+            ));
+        }
+    }
+    *irqs = kept;
+}
+
+fn fix_irqs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let mut max_irq = cfg
+        .platform
+        .gic
+        .max_spi_irq
+        .clamp(GIC_SPI_BASE, GIC_MAX_INTID);
+    let mut used = BTreeSet::<u32>::new();
+
+    if cfg.platform.uart.irq != 0 {
+        let uirq = cfg.platform.uart.irq;
+        if !(GIC_SPI_BASE..=max_irq).contains(&uirq) {
+            if let Some(new_irq) = alloc_free_irq(&mut used, &mut max_irq, actions) {
+                cfg.platform.uart.irq = new_irq;
+                actions.push(format!("Reassigned platform.uart IRQ {uirq} -> {new_irq}"));
+            } else {
+                cfg.platform.uart.irq = 0;
+                actions.push(format!("Cleared out-of-range platform.uart IRQ {uirq}"));
+            }
+        } else {
+            used.insert(uirq);
+        }
+    }
+
+    if let Some(smmu) = &mut cfg.platform.smmu {
+        fix_irq_vec(
+            &mut smmu.irqs,
+            &mut used,
+            &mut max_irq,
+            "platform.smmu",
+            actions,
+        );
+    }
+
+    for vm in &mut cfg.vms {
+        let vm_name = vm.name.clone();
+        for dev in &mut vm.passthrough_devices {
+            let scope = format!("VM '{vm_name}' device '{}'", dev.name);
+            fix_irq_vec(&mut dev.irqs, &mut used, &mut max_irq, &scope, actions);
+        }
+        for pci in &mut vm.pci_devices {
+            let scope = format!("VM '{vm_name}' PCI '{}'", pci.bdf);
+            fix_irq_vec(&mut pci.irqs, &mut used, &mut max_irq, &scope, actions);
+        }
+        let scope = format!("VM '{vm_name}' extra");
+        fix_irq_vec(&mut vm.extra_irqs, &mut used, &mut max_irq, &scope, actions);
+    }
+
+    cfg.platform.gic.max_spi_irq = max_irq;
+}
+
+fn next_free_bdf(used: &mut BTreeSet<u16>) -> u16 {
+    for dev in 1..32u16 {
+        let bdf = dev << 3;
+        if used.insert(bdf) {
+            return bdf;
+        }
+    }
+    for bdf in 0..=u16::MAX {
+        if used.insert(bdf) {
+            return bdf;
+        }
+    }
+    0
+}
+
+fn next_free_bdf_pair(a: &mut BTreeSet<u16>, b: &mut BTreeSet<u16>) -> u16 {
+    for dev in 1..32u16 {
+        let bdf = dev << 3;
+        if !a.contains(&bdf) && !b.contains(&bdf) {
+            a.insert(bdf);
+            b.insert(bdf);
+            return bdf;
+        }
+    }
+    for bdf in 0..=u16::MAX {
+        if !a.contains(&bdf) && !b.contains(&bdf) {
+            a.insert(bdf);
+            b.insert(bdf);
+            return bdf;
+        }
+    }
+    0
+}
+
+fn fix_ivshmem_and_bdfs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let vm_names: Vec<String> = cfg.vms.iter().map(|v| v.name.clone()).collect();
+    let mut vm_bdfs: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); cfg.vms.len()];
+    let mut phys_bdfs: BTreeSet<u16> = BTreeSet::new();
+
+    for (vm_idx, vm) in cfg.vms.iter_mut().enumerate() {
+        for pci in &mut vm.pci_devices {
+            // 1. Ensure physical PCI BDF is valid and globally unique across all VMs.
+            let phys_ok = parse_bdf(&pci.bdf).filter(|&b| phys_bdfs.insert(b));
+            if phys_ok.is_none() {
+                let old = pci.bdf.clone();
+                let new_phys = if pci.vbdf.is_none() {
+                    next_free_bdf_pair(&mut phys_bdfs, &mut vm_bdfs[vm_idx])
+                } else {
+                    next_free_bdf(&mut phys_bdfs)
+                };
+                let new_str = format_bdf(new_phys);
+                pci.bdf = new_str.clone();
+                actions.push(format!(
+                    "Reassigned colliding/invalid physical PCI BDF '{old}' -> '{new_str}' in VM '{}'",
+                    vm.name
+                ));
+                if pci.vbdf.is_none() {
+                    continue;
+                }
+            }
+
+            // 2. Ensure virtual PCI BDF (vbdf or bdf) is valid and unique within this VM.
+            let virt_str = pci.vbdf.as_deref().unwrap_or(&pci.bdf);
+            match parse_bdf(virt_str) {
+                Some(bdf) if vm_bdfs[vm_idx].insert(bdf) => {}
+                _ => {
+                    let new_bdf = format_bdf(next_free_bdf(&mut vm_bdfs[vm_idx]));
+                    let old = virt_str.to_string();
+                    pci.vbdf = Some(new_bdf.clone());
+                    actions.push(format!(
+                        "Reassigned colliding/invalid virtual PCI BDF '{old}' -> '{new_bdf}' in VM '{}'",
+                        vm.name
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut seen_channels = BTreeSet::<String>::new();
+    for (ch_idx, ch) in cfg.ivshmem_channels.iter_mut().enumerate() {
+        if ch.name.trim().is_empty() || !seen_channels.insert(ch.name.clone()) {
+            let new_name = {
+                let first = format!("ivshmem-ch{ch_idx}");
+                if !seen_channels.contains(&first) {
+                    first
+                } else {
+                    let mut suffix = 1usize;
+                    loop {
+                        let cand = format!("ivshmem-ch{ch_idx}-{suffix}");
+                        if !seen_channels.contains(&cand) {
+                            break cand;
+                        }
+                        suffix += 1;
+                    }
+                }
+            };
+            let old = ch.name.clone();
+            ch.name = new_name.clone();
+            seen_channels.insert(new_name.clone());
+            actions.push(format!(
+                "Renamed duplicate/empty IVSHMEM channel '{old}' -> '{new_name}'"
+            ));
+        }
+
+        if vm_names.is_empty() {
+            if !ch.peers.is_empty() {
+                let dropped = ch.peers.len();
+                ch.peers.clear();
+                actions.push(format!(
+                    "Cleared {dropped} IVSHMEM '{}' peer(s) because no VMs exist",
+                    ch.name
+                ));
+            }
+            continue;
+        }
+
+        // Resolve unknown VM peers and duplicate VM peers within the same channel.
+        let mut used_vms_in_channel = BTreeSet::<usize>::new();
+        let mut fixed_peers = Vec::with_capacity(ch.peers.len());
+        for mut peer in ch.peers.drain(..) {
+            let orig_idx = vm_names.iter().position(|n| n == &peer.vm_name);
+            let resolved_idx = match orig_idx {
+                Some(i) if used_vms_in_channel.insert(i) => i,
+                other => {
+                    // Pick an unused VM for this channel, or drop duplicate peer if none remain.
+                    if let Some(free_vm_idx) =
+                        (0..vm_names.len()).find(|i| !used_vms_in_channel.contains(i))
+                    {
+                        used_vms_in_channel.insert(free_vm_idx);
+                        let old_vm = peer.vm_name.clone();
+                        peer.vm_name = vm_names[free_vm_idx].clone();
+                        let reason = if other.is_some() {
+                            "duplicate"
+                        } else {
+                            "unknown"
+                        };
+                        actions.push(format!(
+                            "Remapped {reason} IVSHMEM '{}' peer VM '{old_vm}' -> '{}'",
+                            ch.name, peer.vm_name
+                        ));
+                        free_vm_idx
+                    } else {
+                        actions.push(format!(
+                            "Removed redundant IVSHMEM '{}' peer VM '{}' (all VMs already attached)",
+                            ch.name, peer.vm_name
+                        ));
+                        continue;
+                    }
+                }
+            };
+
+            match parse_bdf(&peer.bdf) {
+                Some(bdf) if vm_bdfs[resolved_idx].insert(bdf) => {}
+                _ => {
+                    let new_bdf = format_bdf(next_free_bdf(&mut vm_bdfs[resolved_idx]));
+                    let old = peer.bdf.clone();
+                    peer.bdf = new_bdf.clone();
+                    actions.push(format!(
+                        "Reassigned IVSHMEM '{}' peer VM '{}' BDF '{old}' -> '{new_bdf}'",
+                        ch.name, peer.vm_name
+                    ));
+                }
+            }
+            fixed_peers.push(peer);
+        }
+        ch.peers = fixed_peers;
+    }
+}
+
+fn fix_acl_slice(acls: &mut [SysRegAcl], scope: &str, actions: &mut Vec<String>) {
+    for acl in acls {
+        if acl.reg_addr == 0 || (acl.reg_addr & !0x3) == 0 {
+            let old = acl.reg_addr;
+            acl.reg_addr = 0xFDD2_0000;
+            actions.push(format!(
+                "Set invalid reg_addr 0x{old:x} on ACL '{scope}:{}' -> 0x{:x}",
+                acl.name, acl.reg_addr
+            ));
+        } else if acl.reg_addr & 0x3 != 0 {
+            let aligned = acl.reg_addr & !0x3;
+            actions.push(format!(
+                "Aligned ACL '{scope}:{}' reg_addr 0x{:x} -> 0x{aligned:x}",
+                acl.name, acl.reg_addr
+            ));
+            acl.reg_addr = aligned;
+        }
+        let overlap = acl.set_only_mask & acl.clear_only_mask;
+        if overlap != 0 {
+            acl.set_only_mask &= !overlap;
+            actions.push(format!(
+                "Cleared conflicting set/clear overlap bits 0x{overlap:x} on ACL '{scope}:{}'",
+                acl.name
+            ));
+        }
+        let required = acl.set_only_mask | acl.clear_only_mask;
+        if (required & !acl.write_mask) != 0 {
+            acl.write_mask |= required;
+            actions.push(format!(
+                "Expanded write_mask on ACL '{scope}:{}' -> 0x{:x}",
+                acl.name, acl.write_mask
+            ));
+        }
+    }
+}
+
+fn fix_sys_reg_acls(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    fix_acl_slice(&mut cfg.default_sys_reg_acl, "default", actions);
+    for vm in &mut cfg.vms {
+        for dev in &mut vm.passthrough_devices {
+            let scope = format!("{}:{}", vm.name, dev.name);
+            fix_acl_slice(&mut dev.sys_reg_acls, &scope, actions);
+        }
+    }
+}

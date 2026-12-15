@@ -1,0 +1,19 @@
+* text=auto eol=lf
+
+# Rust & Assembly
+*.rs text eol=lf
+*.S text eol=lf
+*.ld text eol=lf
+
+# Config, Docs & Scripts
+*.toml text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+
+# Web
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf

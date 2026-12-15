@@ -1,0 +1,20 @@
+[package]
+name = "taichu-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core EL2 Type-1 hypervisor partition, memory, scheduler, vdev, trap, and hypercall subsystems for Taichu"
+
+[features]
+default = []
+std = ["taichu-config/std", "taichu-arch/std"]
+
+[lib]
+name = "taichu_core"
+path = "src/lib.rs"
+
+[dependencies]
+taichu-config = { path = "../taichu-config", default-features = false }
+taichu-arch = { path = "../taichu-arch" }

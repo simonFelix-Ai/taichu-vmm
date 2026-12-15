@@ -1,0 +1,17 @@
+[package]
+name = "taichu-dm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dom0 VirtIO split-queue engine and device model backends (blk, net, console) for Taichu"
+
+[lib]
+name = "taichu_dm"
+path = "src/lib.rs"
+
+[dependencies]
+taichu-config = { path = "../taichu-config" }
+taichu-arch = { path = "../taichu-arch", features = ["std"] }
+taichu-core = { path = "../taichu-core", features = ["std"] }

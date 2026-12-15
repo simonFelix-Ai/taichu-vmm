@@ -1,0 +1,21 @@
+[package]
+name = "taichu-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Taichu Type-1 Hypervisor configuration schema, board presets, scenarios, auto-fix, validator, and exporters"
+
+[features]
+default = ["std"]
+std = ["dep:serde", "dep:serde_json", "serde/std", "serde_json/std", "crc32fast/std"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+crc32fast.workspace = true
+
+[[example]]
+name = "config"
+required-features = ["std"]
