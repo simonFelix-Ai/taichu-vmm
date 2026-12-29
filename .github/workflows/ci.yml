@@ -1,0 +1,40 @@
+name: Taichu CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  docker-sdk:
+    name: Offline VMM SDK and QEMU
+    runs-on: ubuntu-latest
+    env:
+      TAICHU_IMAGE: taichu-sdk:ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep Studio sources and release binaries out of Git
+        run: |
+          if git ls-files | grep -E '(^trial/|(^|/)(studio/(web|server)/|taichu-vmm-studio/|taichu-studio-linux-|taichu-studio$))'; then
+            echo "Distribute Studio through GitHub Releases."
+            exit 1
+          fi
+          bash -n scripts/resolve_studio.sh
+          bash -n scripts/rollback_studio.sh
+
+      - name: Verify Studio update signatures, offline fallback and rollback
+        run: python3 scripts/test_studio_update.py
+
+      - name: Build air-gap SDK Docker image
+        run: ./scripts/docker-env.sh build
+
+      - name: Verify full workspace tests, clippy & no_std offline (--network none)
+        run: ./scripts/docker-env.sh test
+
+      - name: Verify bare-metal kernel build & QEMU EL2 boot offline (--network none)
+        run: ./scripts/docker-env.sh qemu
+
+      - name: Validate and export the public example without Studio
+        run: ./scripts/docker-env.sh exec --offline cargo run --locked --offline -p taichu-config --example config

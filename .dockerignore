@@ -1,0 +1,35 @@
+/out/
+# Ignore build outputs, git history, and non-SDK media/docs to keep Docker context minimal
+.git
+.gitignore
+target/
+**/target/
+/dist/
+/vendor/
+/guest-images/
+/guest-images-src/
+vmm/crates/taichu-kernel/target-dual/
+marketing/
+docs/*
+!docs/RK3588_MEASUREMENT.md
+node_modules/
+**/node_modules/
+*.mp4
+*.wav
+*.log
+*.tar
+*.tar.gz
+*.tar.zst
+*.dtb
+*.h1cfg
+.DS_Store
+*.swp
+.vscode/
+.idea/
+tmp/
+
+# Never include a local Studio checkout in public image builds.
+/studio/
+/taichu-vmm-studio/
+
+/trial/

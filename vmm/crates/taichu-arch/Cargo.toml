@@ -1,0 +1,17 @@
+[package]
+name = "taichu-arch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ARMv8-A EL2 hardware abstraction, MMU, GICv3/vGICv3, SMMUv3, timer, UART, and vPSCI primitives for Taichu Type-1 Hypervisor"
+
+[features]
+default = []
+std = []
+rk3588 = []
+
+[lib]
+name = "taichu_arch"
+path = "src/lib.rs"

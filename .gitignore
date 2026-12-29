@@ -1,0 +1,43 @@
+/out/
+# Rust / Cargo build outputs
+/target
+**/target
+
+# Node.js dependencies
+node_modules/
+**/node_modules/
+
+# Rendered video & media artifacts
+/marketing/
+/video/
+*.mp3
+__pycache__/
+*.pyc
+.env
+*.mp4
+*.wav
+
+# Logs & generated device trees / configs
+*.log
+*.dtb
+*.h1cfg
+
+# OS / Editor / Temp files
+.DS_Store
+*.swp
+.vscode/
+.idea/
+tmp/
+
+# Offline delivery bundles & local vendored crates
+/dist/
+/vendor/
+/guest-images/
+/guest-images-src/
+vmm/crates/taichu-kernel/target-dual/
+
+# Studio is maintained in a separate checkout.
+/studio/
+/taichu-vmm-studio/
+/taichu-studio-linux-*
+/trial/

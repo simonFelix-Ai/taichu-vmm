@@ -1,0 +1,4 @@
+{
+  "payload": "{\"sha256\":{\"aarch64\":\"0c9cc12a4cdc6f9826a866ae2785d529026dc81ccef892da5d2da054ec631025\",\"x86_64\":\"41604326291d3bf58c636e1daed8890fbc352061e5fa7cf36837ab31615dd26f\"},\"tag\":\"studio-v0.1.0\"}",
+  "signature": "MEQCIHRLNqyXTS8xcVIk+8XWyrABAd+03/deAh9929fndq2nAiAMcS+1hGLWw3S3UOZim4o5p9tIoFsv9e4cFwGOzoBe7A=="
+}
