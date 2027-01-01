@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 
 use crate::scenarios::{compute_free_ram_spans, find_aligned_span, subtract_span};
 use crate::schema::{
-    format_bdf, parse_bdf, GicVersion, HyperSystemConfig, MemoryRegion, SysRegAcl,
-    ValidationReport, VirtioDeviceConfig, VmOsImages, GIC_MAX_INTID, GIC_PPI_BASE, GIC_SPI_BASE,
-    PAGE_SIZE_4K,
+    format_bdf, parse_bdf, GicVersion, HyperSystemConfig, IvshmemChannelConfig, MemoryRegion,
+    SysRegAcl, ValidationReport, VirtioDeviceConfig, VmOsImages, GIC_MAX_INTID, GIC_PPI_BASE,
+    GIC_SPI_BASE, PAGE_SIZE_4K,
 };
 use crate::validator::validate_config;
 
@@ -125,6 +125,7 @@ pub fn auto_fix_config(cfg: &mut HyperSystemConfig) -> AutoFixReport {
 
     // 8. Reassign invalid/conflicting physical SPI IRQs
     fix_irqs(cfg, &mut actions);
+    fix_virtio_irqs(cfg, &mut actions);
 
     let validation_after = validate_config(cfg);
     AutoFixReport {
@@ -1007,152 +1008,152 @@ fn fix_guest_ipas(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
     }
 }
 
-fn alloc_free_irq(
-    used: &mut BTreeSet<u32>,
-    max_spi_irq: &mut u32,
-    actions: &mut Vec<String>,
-) -> Option<u32> {
-    if let Some(free) = (GIC_SPI_BASE..=*max_spi_irq).find(|i| !used.contains(i)) {
-        used.insert(free);
-        return Some(free);
-    }
-    if *max_spi_irq < GIC_MAX_INTID {
-        if let Some(free) = ((*max_spi_irq + 1)..=GIC_MAX_INTID).find(|i| !used.contains(i)) {
-            let old_max = *max_spi_irq;
-            *max_spi_irq = GIC_MAX_INTID;
-            actions.push(format!(
-                "Expanded platform.gic.max_spi_irq {old_max} -> {GIC_MAX_INTID} to accommodate SPI {free}"
-            ));
-            used.insert(free);
-            return Some(free);
+// Reserve valid assignments before choosing replacement SPIs. A board with
+// no usable spare line must retain the error, not lose an interrupt or gain
+// an unsupported GIC capacity.
+fn fix_irqs<'a>(cfg: &'a mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let max_irq = cfg.platform.gic.max_spi_irq.min(GIC_MAX_INTID);
+    let mut used = BTreeSet::new();
+    let mut conflicts = Vec::new();
+    let mut reserve = |irqs: &'a mut [u32], mounts: usize, scope: String| {
+        for irq in irqs {
+            if !(GIC_SPI_BASE..=max_irq).contains(irq) || !used.insert(*irq) {
+                conflicts.push((irq, mounts, scope.clone()));
+            }
         }
-    }
-    None
-}
-
-fn fix_irq_vec(
-    irqs: &mut Vec<u32>,
-    used: &mut BTreeSet<u32>,
-    max_spi_irq: &mut u32,
-    scope: &str,
-    actions: &mut Vec<String>,
-) {
-    let mut kept = Vec::with_capacity(irqs.len());
-    for &irq in irqs.iter() {
-        if (GIC_SPI_BASE..=*max_spi_irq).contains(&irq) && used.insert(irq) {
-            kept.push(irq);
-        } else if let Some(new_irq) = alloc_free_irq(used, max_spi_irq, actions) {
-            kept.push(new_irq);
-            actions.push(format!("Reassigned {scope} IRQ {irq} -> {new_irq}"));
-        } else {
-            actions.push(format!(
-                "Removed unallocatable conflicting {scope} IRQ {irq} (all GIC SPIs exhausted)"
-            ));
-        }
-    }
-    *irqs = kept;
-}
-
-fn fix_irqs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
-    let mut max_irq = cfg
-        .platform
-        .gic
-        .max_spi_irq
-        .clamp(GIC_SPI_BASE, GIC_MAX_INTID);
-    let mut used = BTreeSet::<u32>::new();
+    };
 
     if cfg.platform.uart.irq != 0 {
-        let uirq = cfg.platform.uart.irq;
-        if !(GIC_SPI_BASE..=max_irq).contains(&uirq) {
-            if let Some(new_irq) = alloc_free_irq(&mut used, &mut max_irq, actions) {
-                cfg.platform.uart.irq = new_irq;
-                actions.push(format!("Reassigned platform.uart IRQ {uirq} -> {new_irq}"));
-            } else {
-                cfg.platform.uart.irq = 0;
-                actions.push(format!("Cleared out-of-range platform.uart IRQ {uirq}"));
-            }
-        } else {
-            used.insert(uirq);
-        }
-    }
-
-    if let Some(smmu) = &mut cfg.platform.smmu {
-        fix_irq_vec(
-            &mut smmu.irqs,
-            &mut used,
-            &mut max_irq,
-            "platform.smmu",
-            actions,
+        // Every VM with an emulated PL011 uses the same UART IRQ.
+        let mounts = cfg
+            .vms
+            .iter()
+            .filter(|vm| vm.virtual_pl011)
+            .map(|vm| vm.doorbells(&cfg.ivshmem_channels).count())
+            .max()
+            .unwrap_or(0);
+        reserve(
+            core::slice::from_mut(&mut cfg.platform.uart.irq),
+            mounts,
+            "platform.uart".into(),
         );
     }
-
+    if let Some(smmu) = &mut cfg.platform.smmu {
+        reserve(&mut smmu.irqs, 0, "platform.smmu".into());
+    }
     for vm in &mut cfg.vms {
-        let vm_name = vm.name.clone();
+        let mounts = vm.doorbells(&cfg.ivshmem_channels).count();
         for dev in &mut vm.passthrough_devices {
-            let scope = format!("VM '{vm_name}' device '{}'", dev.name);
-            fix_irq_vec(&mut dev.irqs, &mut used, &mut max_irq, &scope, actions);
+            reserve(
+                &mut dev.irqs,
+                mounts,
+                format!("VM '{}' device '{}'", vm.name, dev.name),
+            );
         }
         for pci in &mut vm.pci_devices {
-            let scope = format!("VM '{vm_name}' PCI '{}'", pci.bdf);
-            fix_irq_vec(&mut pci.irqs, &mut used, &mut max_irq, &scope, actions);
+            reserve(
+                &mut pci.irqs,
+                0,
+                format!("VM '{}' PCI '{}'", vm.name, pci.bdf),
+            );
         }
-        let scope = format!("VM '{vm_name}' extra");
-        fix_irq_vec(&mut vm.extra_irqs, &mut used, &mut max_irq, &scope, actions);
+        reserve(
+            &mut vm.extra_irqs,
+            mounts,
+            format!("VM '{}' extra", vm.name),
+        );
     }
-
-    cfg.platform.gic.max_spi_irq = max_irq;
+    // Every VM's fixed doorbells start at the same SPI. Place the most
+    // constrained routes first so a flexible device cannot take their last slot.
+    conflicts.sort_by_key(|(_, mounts, _)| core::cmp::Reverse(*mounts));
+    for (irq, mounts, scope) in conflicts {
+        let fixed =
+            IvshmemChannelConfig::doorbell_irq(0)..IvshmemChannelConfig::doorbell_irq(mounts);
+        if let Some(new_irq) =
+            (GIC_SPI_BASE..=max_irq).find(|i| !fixed.contains(i) && used.insert(*i))
+        {
+            actions.push(format!("Reassigned {scope} IRQ {irq} -> {new_irq}"));
+            *irq = new_irq;
+        }
+    }
 }
 
-fn next_free_bdf(used: &mut BTreeSet<u16>) -> u16 {
-    for dev in 1..32u16 {
-        let bdf = dev << 3;
-        if used.insert(bdf) {
-            return bdf;
+fn fix_virtio_irqs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    let max_irq = cfg.platform.gic.max_spi_irq.min(GIC_MAX_INTID);
+    for vm in &mut cfg.vms {
+        if vm.virtio_devices.is_empty() {
+            continue;
+        }
+        let mut used: BTreeSet<_> = vm
+            .routed_irqs(cfg.platform.uart.irq)
+            .chain(vm.doorbells(&cfg.ivshmem_channels).map(|(_, _, irq)| irq))
+            .collect();
+        let mut conflicts = Vec::new();
+        for (index, dev) in vm.virtio_devices.iter().enumerate() {
+            let irq = dev.effective_irq(index);
+            if !(GIC_SPI_BASE..=max_irq).contains(&irq) || !used.insert(irq) {
+                conflicts.push((index, irq));
+            }
+        }
+        // Do not steal a later device's line or alter physical routing.
+        let free = (GIC_SPI_BASE..=max_irq).filter(|irq| !used.contains(irq));
+        for ((index, old), irq) in conflicts.into_iter().zip(free) {
+            let dev = &mut vm.virtio_devices[index];
+            dev.irq = Some(irq);
+            actions.push(format!(
+                "Reassigned VM '{}' VirtIO '{}' IRQ {old} -> {irq}",
+                vm.name, dev.name
+            ));
         }
     }
-    for bdf in 0..=u16::MAX {
-        if used.insert(bdf) {
-            return bdf;
-        }
-    }
-    0
 }
 
-fn next_free_bdf_pair(a: &mut BTreeSet<u16>, b: &mut BTreeSet<u16>) -> u16 {
-    for dev in 1..32u16 {
-        let bdf = dev << 3;
-        if !a.contains(&bdf) && !b.contains(&bdf) {
-            a.insert(bdf);
-            b.insert(bdf);
-            return bdf;
-        }
-    }
-    for bdf in 0..=u16::MAX {
-        if !a.contains(&bdf) && !b.contains(&bdf) {
-            a.insert(bdf);
-            b.insert(bdf);
-            return bdf;
-        }
-    }
-    0
+fn bdf_candidates() -> impl Iterator<Item = u16> {
+    // Prefer bus zero, devices 1..31, function zero.
+    (1..32u16).map(|dev| dev << 3).chain(0..=u16::MAX)
 }
 
 fn fix_ivshmem_and_bdfs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
     let vm_names: Vec<String> = cfg.vms.iter().map(|v| v.name.clone()).collect();
     let mut vm_bdfs: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); cfg.vms.len()];
     let mut phys_bdfs: BTreeSet<u16> = BTreeSet::new();
+    // First owners keep their addresses. Before fixing earlier rows reserve
+    // PCI devices and doorbells that have not yet been visited.
+    let mut reserved_phys: BTreeSet<_> = cfg
+        .vms
+        .iter()
+        .flat_map(|vm| &vm.pci_devices)
+        .filter_map(|pci| parse_bdf(&pci.bdf))
+        .collect();
 
     for (vm_idx, vm) in cfg.vms.iter_mut().enumerate() {
+        if vm.pci_devices.is_empty() {
+            continue;
+        }
+        let mut reserved: BTreeSet<_> = vm
+            .pci_devices
+            .iter()
+            .filter_map(|pci| parse_bdf(pci.vbdf.as_deref().unwrap_or(&pci.bdf)))
+            .chain(
+                cfg.ivshmem_channels
+                    .iter()
+                    .flat_map(|ch| &ch.peers)
+                    .filter(|p| p.vm_name == vm.name)
+                    .filter_map(|p| parse_bdf(&p.bdf)),
+            )
+            .collect();
         for pci in &mut vm.pci_devices {
             // 1. Ensure physical PCI BDF is valid and globally unique across all VMs.
             let phys_ok = parse_bdf(&pci.bdf).filter(|&b| phys_bdfs.insert(b));
             if phys_ok.is_none() {
                 let old = pci.bdf.clone();
-                let new_phys = if pci.vbdf.is_none() {
-                    next_free_bdf_pair(&mut phys_bdfs, &mut vm_bdfs[vm_idx])
-                } else {
-                    next_free_bdf(&mut phys_bdfs)
+                let Some(new_phys) = bdf_candidates().find(|bdf| {
+                    !reserved_phys.contains(bdf) && (pci.vbdf.is_some() || !reserved.contains(bdf))
+                }) else {
+                    // No free function. Leave the conflict visible to the caller.
+                    continue;
                 };
+                reserved_phys.insert(new_phys);
                 let new_str = format_bdf(new_phys);
                 pci.bdf = new_str.clone();
                 actions.push(format!(
@@ -1160,6 +1161,8 @@ fn fix_ivshmem_and_bdfs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) 
                     vm.name
                 ));
                 if pci.vbdf.is_none() {
+                    reserved.insert(new_phys);
+                    vm_bdfs[vm_idx].insert(new_phys);
                     continue;
                 }
             }
@@ -1169,7 +1172,11 @@ fn fix_ivshmem_and_bdfs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) 
             match parse_bdf(virt_str) {
                 Some(bdf) if vm_bdfs[vm_idx].insert(bdf) => {}
                 _ => {
-                    let new_bdf = format_bdf(next_free_bdf(&mut vm_bdfs[vm_idx]));
+                    let Some(free) = bdf_candidates().find(|&bdf| reserved.insert(bdf)) else {
+                        continue;
+                    };
+                    vm_bdfs[vm_idx].insert(free);
+                    let new_bdf = format_bdf(free);
                     let old = virt_str.to_string();
                     pci.vbdf = Some(new_bdf.clone());
                     actions.push(format!(
@@ -1182,6 +1189,7 @@ fn fix_ivshmem_and_bdfs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) 
     }
 
     let mut seen_channels = BTreeSet::<String>::new();
+    let mut reassign = Vec::new();
     for (ch_idx, ch) in cfg.ivshmem_channels.iter_mut().enumerate() {
         if ch.name.trim().is_empty() || !seen_channels.insert(ch.name.clone()) {
             let new_name = {
@@ -1254,21 +1262,32 @@ fn fix_ivshmem_and_bdfs(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) 
                 }
             };
 
-            match parse_bdf(&peer.bdf) {
-                Some(bdf) if vm_bdfs[resolved_idx].insert(bdf) => {}
-                _ => {
-                    let new_bdf = format_bdf(next_free_bdf(&mut vm_bdfs[resolved_idx]));
-                    let old = peer.bdf.clone();
-                    peer.bdf = new_bdf.clone();
-                    actions.push(format!(
-                        "Reassigned IVSHMEM '{}' peer VM '{}' BDF '{old}' -> '{new_bdf}'",
-                        ch.name, peer.vm_name
-                    ));
-                }
+            if !parse_bdf(&peer.bdf).is_some_and(|bdf| {
+                cfg.platform.ecam_contains_bdf(bdf) && vm_bdfs[resolved_idx].insert(bdf)
+            }) {
+                reassign.push((ch_idx, fixed_peers.len(), resolved_idx));
             }
             fixed_peers.push(peer);
         }
         ch.peers = fixed_peers;
+    }
+
+    // Keep reachable endpoints in place. An exhausted guest ECAM needs
+    // manual intervention, not a BDF on an inaccessible bus.
+    for (ch_idx, peer_idx, vm_idx) in reassign {
+        if let Some(bdf) = bdf_candidates()
+            .take_while(|&bdf| cfg.platform.ecam_contains_bdf(bdf))
+            .find(|&bdf| vm_bdfs[vm_idx].insert(bdf))
+        {
+            let ch = &mut cfg.ivshmem_channels[ch_idx];
+            let peer = &mut ch.peers[peer_idx];
+            let new_bdf = format_bdf(bdf);
+            actions.push(format!(
+                "Reassigned IVSHMEM '{}' peer VM '{}' BDF '{}' -> '{new_bdf}'",
+                ch.name, peer.vm_name, peer.bdf
+            ));
+            peer.bdf = new_bdf;
+        }
     }
 }
 

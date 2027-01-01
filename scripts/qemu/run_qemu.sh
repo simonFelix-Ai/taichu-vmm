@@ -31,8 +31,9 @@ echo "[run_qemu.sh] Launching qemu-system-aarch64 (GICv3, EL2 virtualization=tru
 
 # The UART marker is printed before PSCI SYSTEM_OFF. Require a clean QEMU
 # exit as well, and bound the wait even if the emulator ignores SIGTERM.
+# Keep QEMU in the launcher's process group so cancelling a job stops it too.
 status=0
-timeout -k 2s "${TIMEOUT_SEC}s" qemu-system-aarch64 \
+timeout --foreground -k 2s "${TIMEOUT_SEC}s" qemu-system-aarch64 \
     -machine virt,gic-version=3,virtualization=true \
     -cpu cortex-a53 \
     -smp 4 \

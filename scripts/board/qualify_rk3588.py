@@ -354,10 +354,13 @@ def measure_interference(board, result, trials):
 
 
 def measure_ipc(board):
-    line = re.search(rb"^\[SHM\] [^\r\n]+", board.linux("ringcheck bench", 25), re.MULTILINE)
-    if line is None:
-        raise RuntimeError("IPC benchmark returned no result")
-    data = fields(line[0])
+    rows = re.findall(rb"^\[SHM\] ([^\r\n]*)\r?$", board.linux("ringcheck bench", 25), re.MULTILINE)
+    if len(rows) != 1:
+        raise RuntimeError("expected one IPC benchmark result")
+    tokens = rows[0].split()
+    data = fields(rows[0])
+    if len(data) != len(tokens) or not all(re.fullmatch(rb"\w+=\d+", token) for token in tokens):
+        raise RuntimeError("invalid or repeated IPC benchmark field")
     required = {"samples", "rtt_p50_ns", "rtt_p99_ns", "rtt_max_ns", "bytes", "duration_ns", "errors"}
     # Match the fixed workload in rk3588_ringcheck.c. Truncated numeric
     # fields must not look like a faster, smaller successful benchmark.

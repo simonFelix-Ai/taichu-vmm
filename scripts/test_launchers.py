@@ -2,6 +2,7 @@
 """Verify launcher paths and explicit offline mode without starting a container."""
 
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tarfile
@@ -109,6 +110,126 @@ class Launchers(unittest.TestCase):
             self.assertEqual((source / "vendor/sample/lib.rs").read_text(), "// vendored\n")
             # An existing bundle supplies its own locked vendor tree.
             (source / "scripts/docker-env.sh").write_text("#!/bin/sh\nexit 17\n")
+
+    def test_failed_sdk_export_preserves_the_archive_and_sidecar(self):
+        engine = self.executable("engine", """
+case "$1" in
+image) exit 0 ;;
+save)
+    if [ "$2" = -o ]; then printf payload > "$3"; else printf payload; fi
+    exit "$FAIL_SAVE" ;;
+*) exit 99 ;;
+esac""")
+        dist = self.root / "delivery files"
+        dist.mkdir()
+        extensions = ["tar", "tar.gz"] + (["tar.zst"] if shutil.which("zstd") else [])
+        for ext in extensions:
+            with self.subTest(ext=ext):
+                path = dist / ("sdk image." + ext)
+                checksum = dist / (path.name + ".sha256")
+                command = [SCRIPTS / "docker-env.sh", "save", path]
+                env = {"CONTAINER_ENGINE": str(engine), "TAICHU_OFFLINE": "1"}
+                path.write_bytes(b"previous")
+                checksum.write_text("previous digest")
+                failed = subprocess.run(command, env={**env, "FAIL_SAVE": "71"},
+                                        capture_output=True, timeout=10)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(path.read_bytes(), b"previous")
+                self.assertEqual(checksum.read_text(), "previous digest")
+                subprocess.run(command, env={**env, "FAIL_SAVE": "0"},
+                               capture_output=True, check=True, timeout=10)
+                subprocess.run(["sha256sum", "--check", "--quiet", checksum.name],
+                               check=True, cwd=dist, timeout=10)
+                self.assertFalse(any(p.name.startswith(".") for p in dist.iterdir()))
+
+    def test_checksum_failure_does_not_replace_the_previous_delivery(self):
+        binary = self.executable("studio", "exit 0")
+        dist = self.root / "delivery files"
+        dist.mkdir()
+        program = dist / f"taichu-studio-linux-{platform.machine()}"
+        program.write_bytes(b"previous executable")
+        (dist / "existing.tar").write_bytes(b"prior package")
+        manifest = dist / "SHA256SUMS.txt"
+        manifest.write_text("previous manifest")
+        self.executable("sha256sum", "echo partial; exit 75")
+        env = {"TAICHU_STUDIO_BIN": str(binary), "OUT_DIR": str(dist), "TAICHU_OFFLINE": "1"}
+        command = [SCRIPTS / "package_offline.sh", "studio-bundle"]
+        result = subprocess.run(command, capture_output=True, timeout=10,
+                                env={**env, "PATH": f"{self.root}:/usr/bin:/bin"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(manifest.read_text(), "previous manifest")
+        self.assertEqual(program.read_bytes(), b"previous executable")
+        subprocess.run(command, check=True, capture_output=True, env=env, timeout=10)
+        self.assertEqual(program.read_bytes(), binary.read_bytes())
+        self.assertEqual(len(manifest.read_text().splitlines()), 2)
+        subprocess.run(["sha256sum", "--check", "--quiet", manifest.name], cwd=dist, check=True)
+        self.assertFalse(any(p.name.startswith(".") for p in dist.iterdir()))
+
+    def test_repeated_exports_refresh_both_kinds_of_checksums(self):
+        dist = self.root / "combined delivery"
+        studio = self.executable("studio", "exit 0")
+        engine = self.executable("engine", """
+case "$1" in
+image) exit 0 ;;
+save) printf '%s' "$PAYLOAD" > "$3" ;;
+*) exit 99 ;;
+esac""")
+        sdk = dist / "taichu-sdk-local copy.tar"
+        env = {"TAICHU_STUDIO_BIN": str(studio), "OUT_DIR": str(dist),
+               "TAICHU_OFFLINE": "1", "CONTAINER_ENGINE": str(engine),
+               "TAICHU_DELIVERY_RECEIPT": "1"}
+
+        def publish(command, payload):
+            result = subprocess.run(command, check=True, text=True, capture_output=True,
+                                    env={**env, "PAYLOAD": payload}, timeout=10)
+            return [line.split(" ", 2)[-1] for line in result.stdout.splitlines()
+                    if line.startswith("[taichu-delivery] ")]
+
+        save = [SCRIPTS / "docker-env.sh", "save", sdk]
+        pack = [SCRIPTS / "package_offline.sh", "studio-bundle"]
+        publish(save, "first")
+        name = f"taichu-studio-linux-{platform.machine()}"
+        sidecar = dist / (name + ".sha256")
+        sidecar.write_text("old checksum")
+        published = publish(pack, "")
+        saved = publish(save, "second")
+        self.assertEqual(sdk.read_text(), "second")
+        for checksum in ("SHA256SUMS.txt", sdk.name + ".sha256", sidecar.name):
+            subprocess.run(["sha256sum", "--check", "--quiet", checksum], cwd=dist, check=True)
+        self.assertCountEqual(published, [name, "SHA256SUMS.txt"])
+        self.assertCountEqual(saved, [sdk.name, "SHA256SUMS.txt"])
+        self.assertEqual(len((dist / "SHA256SUMS.txt").read_text().splitlines()), 2)
+
+    def test_all_stages_the_entire_delivery_before_publishing(self):
+        source = self.root / "VMM"
+        for directory in ("scripts/package", "scripts/qemu", "vmm", "vendor", ".cargo"):
+            (source / directory).mkdir(parents=True)
+        for script in ("package_offline.sh", "package/package_offline.sh", "qemu/run_qemu.sh"):
+            shutil.copy(SCRIPTS / script, source / "scripts" / script)
+        (source / ".cargo/config.toml").write_text('[build]\ntarget-dir = "out/cargo"\n')
+        for name in ("LICENSE", "COMMERCIAL_LICENSE.md"):
+            (source / name).write_text("test")
+        release = source / "out/cargo/aarch64-unknown-none-softfloat/release"
+        release.mkdir(parents=True)
+        for name in ("taichu-kernel", "taichu.bin", "boot.h1cfg"):
+            (release / name).write_text("test")
+        sdk = source / "scripts/docker-env.sh"
+        sdk.write_text("""#!/bin/sh
+if [ "$1" = save ]; then printf partial > "$2"; exit 73; fi
+if [ "$3" = tar ]; then exec tar -cf - vendor; fi
+exit 0
+""")
+        sdk.chmod(0o755)
+        dist = source / "out/dist"
+        dist.mkdir()
+        manifest = dist / "SHA256SUMS.txt"
+        manifest.write_text("previous")
+        result = subprocess.run([source / "scripts/package_offline.sh", "all"], cwd=source,
+                                capture_output=True, timeout=10,
+                                env={"TAICHU_VERSION": "test", "TAICHU_OFFLINE": "1"})
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(list(dist.iterdir()), [manifest])
+        self.assertEqual(manifest.read_text(), "previous")
 
     def test_offline_docker_bundle_exports_only_a_local_image(self):
         engine = self.executable("engine", """

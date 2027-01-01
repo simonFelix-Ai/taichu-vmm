@@ -370,6 +370,17 @@ impl VirtualGicV3 {
         self.test_irq_bit(vcpu, virq, |s| s.enabled, &self.spi_enabled)
     }
 
+    #[inline]
+    fn distributor_enabled(&self) -> bool {
+        self.gicd_ctlr & (gicd::CTLR_ENABLE_GRP1_NS | gicd::CTLR_ENABLE_GRP0) != 0
+    }
+
+    /// Whether a new SPI can be delivered without another distributor write.
+    #[inline]
+    pub fn spi_delivery_enabled(&self, irq: IrqId) -> bool {
+        irq.is_spi() && self.distributor_enabled() && self.is_enabled(VcpuId::BSP, irq)
+    }
+
     /// Returns the configured pending LR for an enabled one-to-one PPI on a
     /// dedicated vCPU. The caller owns the hardware LR and physical EOI.
     pub fn direct_ppi_lr(&self, vcpu: VcpuId, irq: IrqId) -> Option<ListRegister> {
@@ -453,9 +464,7 @@ impl VirtualGicV3 {
             return;
         }
 
-        let gicd_enabled =
-            (self.gicd_ctlr & (gicd::CTLR_ENABLE_GRP1_NS | gicd::CTLR_ENABLE_GRP0)) != 0;
-        let spi_summary = if gicd_enabled {
+        let spi_summary = if self.distributor_enabled() {
             self.spi_pending_summary
         } else {
             0
@@ -848,6 +857,29 @@ impl VirtualGicV3 {
 
     /// Emulates a guest write to virtual `GICD` MMIO at `offset`.
     pub fn emulate_gicd_write(&mut self, offset: usize, size_bytes: u8, val: u64) {
+        self.emulate_gicd_write_with_targets(offset, size_bytes, val, |_| {});
+    }
+
+    /// Report each pending SPI made deliverable by this write. The target
+    /// may be running on a different CPU, with no further traps of its own.
+    pub fn emulate_gicd_write_with_targets(
+        &mut self,
+        offset: usize,
+        size_bytes: u8,
+        val: u64,
+        mut on_target: impl FnMut(usize),
+    ) {
+        let mut notify = |gic: &Self, word: usize, changed: u32| {
+            if !gic.distributor_enabled() {
+                return;
+            }
+            let mut bits = changed & gic.spi_pending[word] & gic.spi_enabled[word];
+            while bits != 0 {
+                let id = word * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                on_target(gic.spi_target[id].as_usize());
+            }
+        };
         if (gicd::IROUTER..0x8000).contains(&offset) {
             let rel = offset - gicd::IROUTER;
             let intid = rel / 8;
@@ -863,7 +895,11 @@ impl VirtualGicV3 {
                 _ => return,
             };
             self.spi_irouter[intid] = updated;
-            self.spi_target[intid] = self.resolve_irouter_target(updated);
+            let target = self.resolve_irouter_target(updated);
+            if self.spi_target[intid] != target {
+                self.spi_target[intid] = target;
+                notify(self, intid / 32, 1 << (intid % 32));
+            }
             return;
         }
 
@@ -872,8 +908,16 @@ impl VirtualGicV3 {
         let bitmap_bytes = num_words * 4;
         match offset {
             gicd::CTLR => {
+                let was_enabled = self.distributor_enabled();
                 self.gicd_ctlr = (v32 & (gicd::CTLR_ENABLE_GRP0 | gicd::CTLR_ENABLE_GRP1_NS))
                     | gicd::CTLR_ARE_NS;
+                if !was_enabled && self.distributor_enabled() {
+                    let mut words = self.spi_pending_summary;
+                    while words != 0 {
+                        notify(self, words.trailing_zeros() as usize, u32::MAX);
+                        words &= words - 1;
+                    }
+                }
             }
             o if (gicd::IGROUPR..gicd::IGROUPR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::IGROUPR) / 4;
@@ -884,8 +928,10 @@ impl VirtualGicV3 {
             o if (gicd::ISENABLER..gicd::ISENABLER + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ISENABLER) / 4;
                 if w >= 1 && w < num_words {
+                    let changed = v32 & !self.spi_enabled[w];
                     self.spi_enabled[w] |= v32;
                     self.update_spi_summary(w);
+                    notify(self, w, changed);
                 }
             }
             o if (gicd::ICENABLER..gicd::ICENABLER + bitmap_bytes).contains(&o) => {
@@ -898,8 +944,10 @@ impl VirtualGicV3 {
             o if (gicd::ISPENDR..gicd::ISPENDR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ISPENDR) / 4;
                 if w >= 1 && w < num_words {
+                    let changed = v32 & !self.spi_pending[w];
                     self.spi_pending[w] |= v32;
                     self.update_spi_summary(w);
+                    notify(self, w, changed);
                 }
             }
             o if (gicd::ICPENDR..gicd::ICPENDR + bitmap_bytes).contains(&o) => {

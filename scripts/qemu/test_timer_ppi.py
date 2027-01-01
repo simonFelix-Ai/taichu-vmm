@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only OR LicenseRef-Hyper1-Commercial
-"""Make a guest timer expire before its virtual GIC interrupt is enabled."""
+"""Check deferred timer PPIs and cross-VM IVSHMEM interrupts in the dual-OS kernel."""
 
 import argparse
 import json
@@ -16,7 +16,6 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 KERNEL = ROOT / "out/kernel-dual/aarch64-unknown-none-softfloat/release/taichu-kernel"
-PROBE = Path(__file__).with_name("timer_ppi.S")
 
 
 def qemu(linux, slot):
@@ -28,6 +27,20 @@ def qemu(linux, slot):
         "-device", "loader,file=guest.dtb,addr=0x54000000,force-raw=on",
         "-device", f"loader,file={slot},addr=0x72000000,force-raw=on",
     ]
+
+
+def check_interrupts(folder, linux, slot, marker):
+    result = subprocess.run(qemu(linux, slot) + ["-serial", "stdio"],
+                            cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=30, text=True, errors="replace")
+    print(result.stdout)
+    result.check_returncode()
+    if (marker not in result.stdout
+            or "qemu-system-aarch64: terminating on signal" in result.stdout
+            or "PANIC:" in result.stdout or "Fatal EL2" in result.stdout
+            or "Contained fault" in result.stdout
+            or "[TAICHU-EL2] System shutdown complete" not in result.stdout):
+        raise SystemExit(f"Interrupt or shutdown verification failed for {linux}")
 
 
 def check_slot_unload(folder):
@@ -71,27 +84,25 @@ def main():
     if args.build:
         subprocess.run([ROOT / "scripts/build/build_kernel.sh", "--dual-os"], check=True)
     with tempfile.TemporaryDirectory() as folder:
-        for image, flags in (("Image", []), ("slot.bin", ["--defsym", "MANAGED_SLOT=1"])):
-            subprocess.run(["aarch64-linux-gnu-as", *flags, "-o", "timer.o", PROBE],
+        for source, image, flags in (
+            ("timer_ppi.S", "Image", []),
+            ("timer_ppi.S", "slot.bin", ["--defsym", "MANAGED_SLOT=1"]),
+            ("ivshmem.S", "ivshmem.bin", []),
+        ):
+            probe = Path(__file__).resolve().with_name(source)
+            subprocess.run(["aarch64-linux-gnu-as", *flags, "-o", "probe.o", probe],
                            cwd=folder, check=True)
-            subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "timer.o", image],
+            subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "probe.o", image],
                            cwd=folder, check=True)
         subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", "guest.dtb", "-"],
                        cwd=folder, check=True, input=b"/dts-v1/; / {};")
         # WFI, B .-4, padded with Linux Image magic so either VM can idle.
         idle = bytes.fromhex("7f2003d5ffffff17") + bytes(48) + b"ARMd" + bytes(4)
         Path(folder, "idle.bin").write_bytes(idle)
-        result = subprocess.run(qemu("Image", "idle.bin") + ["-serial", "stdio"],
-                                cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=30, text=True, errors="replace")
-        print(result.stdout)
-        result.check_returncode()
-        if ("TIMER: three deferred interrupts delivered" not in result.stdout
-                or "qemu-system-aarch64: terminating on signal" in result.stdout
-                or "PANIC:" in result.stdout or "Fatal EL2" in result.stdout
-                or "[TAICHU-EL2] System shutdown complete" not in result.stdout):
-            raise SystemExit("Virtual timer or shutdown verification failed")
+        check_interrupts(folder, "Image", "idle.bin", "TIMER: three deferred interrupts delivered")
         check_slot_unload(folder)
+        check_interrupts(folder, "ivshmem.bin", "ivshmem.bin",
+                         "IVSHMEM: MMIO and HVC delivered across VMs")
 
 
 if __name__ == "__main__":

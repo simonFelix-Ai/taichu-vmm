@@ -59,6 +59,8 @@ pub fn start_if_ready(cpu: usize, frame: &mut TrapFrame) {
     install_guest_context(vcpu, &vm.stage2, &state.alloc);
     *frame = vcpu.trap_frame;
     vcpu.state = VcpuState::Running;
+    // An SPI routed here while this CPU was offline has no wakeup of its own.
+    vm.vgic.sync_to_lrs(vcpu.id, &mut crate::hardware_lrs(cpu));
     PCPU_VM_ID[cpu].store(VM.as_usize(), Ordering::Release);
     #[cfg(not(feature = "rk3588"))]
     crate::kprintln!(

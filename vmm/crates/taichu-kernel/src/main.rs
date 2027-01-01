@@ -88,7 +88,7 @@ static PCPU_VM_ID: [AtomicUsize; MAX_DUAL_OS_CPUS] = [
     AtomicUsize::new(0),
 ];
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct TrapMetrics {
     sync_total: u64,
     data_aborts: u64,
@@ -96,6 +96,7 @@ struct TrapMetrics {
     smc_calls: u64,
     sysreg_traps: u64,
     irq_traps: u64,
+    ivshmem_doorbells: usize,
 }
 
 #[allow(dead_code)]
@@ -107,7 +108,6 @@ struct HypervisorState {
     active_vcpu_idx: usize,
     hyp_timer_irq: IrqId,
     maint_irq: IrqId,
-    uart_irq: IrqId,
     metrics: TrapMetrics,
     #[cfg(feature = "dual-os")]
     runtime: lifecycle::RuntimeGuests,
@@ -304,7 +304,6 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
 
         let hyp_timer_irq = IrqId::new(decoded_cfg.platform.timer.hyp);
         let maint_irq = IrqId::new(decoded_cfg.platform.gic.maintenance_irq);
-        let uart_irq = IrqId::new(decoded_cfg.platform.uart.irq);
         // Reclaim boot-time decoded configuration allocations before non-returning `enter_trap_frame`.
         drop(decoded_cfg);
         let _ = sched.schedule_next(0);
@@ -317,7 +316,6 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
             active_vcpu_idx: 0,
             hyp_timer_irq,
             maint_irq,
-            uart_irq,
             metrics: TrapMetrics::default(),
         });
     }
@@ -350,7 +348,6 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
 
         let hyp_timer_irq = IrqId::new(decoded_cfg.platform.timer.hyp);
         let maint_irq = IrqId::new(decoded_cfg.platform.gic.maintenance_irq);
-        let uart_irq = IrqId::new(decoded_cfg.platform.uart.irq);
 
         let physical_uart_irq = IrqId::new(platform::UART_IRQ);
         // Enable the vGIC kick, maintenance and timer PPIs, and the platform UART.
@@ -414,7 +411,6 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
             active_vcpu_idx: 0,
             hyp_timer_irq,
             maint_irq,
-            uart_irq,
             metrics: TrapMetrics::default(),
             runtime,
             deferred_timer_ppis: 0,
@@ -743,7 +739,6 @@ fn handle_vm_fault_halt(reason: taichu_core::FaultReason, elr: u64, ipa: u64, es
 fn print_shutdown_summary_and_halt(
     used_frames: usize,
     free_frames: usize,
-    doorbells: usize,
     m: TrapMetrics,
     vttbr: u64,
     hvc_256_ticks: u64,
@@ -777,7 +772,7 @@ fn print_shutdown_summary_and_halt(
     );
     kprintln!(
         "  IPC/Mem: ivshmem_doorbells={} frames_used={}/{} heap_active={}B bump={}B/{}B (allocs={} hits={} reclaims={})",
-        doorbells,
+        m.ivshmem_doorbells,
         used_frames,
         used_frames + free_frames,
         hs.active_bytes,
@@ -860,7 +855,7 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
         _ => {}
     }
 
-    let mut shutdown_summary: Option<(usize, usize, usize, TrapMetrics, u64, u64, u64)> = None;
+    let mut shutdown_summary: Option<(usize, usize, TrapMetrics, u64, u64, u64)> = None;
     let mut fault_reason = None;
 
     {
@@ -887,24 +882,20 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             &mut state.sched,
             &GLOBAL_TELEMETRY,
         );
+        if state.partitions.partitions[vm_idx]
+            .vdev_bus
+            .has_pending_ivshmem()
+        {
+            state.metrics.ivshmem_doorbells += state.partitions.route_ivshmem_doorbells();
+        }
 
         match outcome {
             TrapOutcome::Resume | TrapOutcome::AdvanceAndResume => return,
             TrapOutcome::ShutdownVm => {
-                let doorbells = state.partitions.route_ivshmem_doorbells();
-                let metrics = TrapMetrics {
-                    sync_total: state.metrics.sync_total,
-                    data_aborts: state.metrics.data_aborts,
-                    hvc_calls: state.metrics.hvc_calls,
-                    smc_calls: state.metrics.smc_calls,
-                    sysreg_traps: state.metrics.sysreg_traps,
-                    irq_traps: state.metrics.irq_traps,
-                };
                 shutdown_summary = Some((
                     state.alloc.used_frames(),
                     state.alloc.free_frames(),
-                    doorbells,
-                    metrics,
+                    state.metrics,
                     state.partitions.partitions[vm_idx].stage2.vttbr_el2(),
                     frame.x[1],
                     frame.x[2],
@@ -929,13 +920,12 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
         handle_vm_fault_halt(reason, elr, ipa, esr);
     }
 
-    if let Some((used_frames, free_frames, doorbells, m, vttbr, hvc_256_ticks, mmio_64_ticks)) =
+    if let Some((used_frames, free_frames, m, vttbr, hvc_256_ticks, mmio_64_ticks)) =
         shutdown_summary
     {
         print_shutdown_summary_and_halt(
             used_frames,
             free_frames,
-            doorbells,
             m,
             vttbr,
             hvc_256_ticks,
@@ -945,14 +935,8 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
 }
 
 #[cfg(feature = "dual-os")]
-fn sync_vm_uart_irq(vm: &mut taichu_core::VmPartition, uart_irq: IrqId, cur_vcpu_idx: usize) -> u32 {
-    let asserted = vm
-        .vdev_bus
-        .pl011_mut()
-        .is_some_and(|pl011| pl011.is_irq_asserted());
-    if asserted {
-        vm.vgic.inject_irq(VcpuId::BSP, uart_irq, None);
-        let target_vcpu = vm.vgic.spi_target(uart_irq);
+fn sync_vm_uart_irq(vm: &mut taichu_core::VmPartition, cur_vcpu_idx: usize) -> u32 {
+    if let Some(target_vcpu) = vm.sync_uart_irq() {
         if target_vcpu.as_usize() != cur_vcpu_idx {
             if let Some(v) = vm.vcpus.get(target_vcpu.as_usize()) {
                 if v.is_runnable() {
@@ -960,8 +944,6 @@ fn sync_vm_uart_irq(vm: &mut taichu_core::VmPartition, uart_irq: IrqId, cur_vcpu
                 }
             }
         }
-    } else {
-        vm.vgic.clear_pending(VcpuId::BSP, uart_irq);
     }
     0
 }
@@ -995,14 +977,7 @@ fn handle_uart_rx(cpu: usize, active: Option<(VmId, VcpuId)>) -> u32 {
                 if let Some(pl011) = vm.vdev_bus.pl011_mut() {
                     pl011.push_rx_bytes(&[b]);
                 }
-                let uart_irq = state.uart_irq;
-                let asserted = vm
-                    .vdev_bus
-                    .pl011_mut()
-                    .is_some_and(|pl011| pl011.is_irq_asserted());
-                if asserted {
-                    vm.vgic.inject_irq(VcpuId::BSP, uart_irq, None);
-                    let target_vcpu = vm.vgic.spi_target(uart_irq);
+                if let Some(target_vcpu) = vm.sync_uart_irq() {
                     if active == Some((target_vm, target_vcpu)) {
                         let mut hw_lrs = hardware_lrs(cpu);
                         vm.vgic.sync_to_lrs(target_vcpu, &mut hw_lrs);
@@ -1113,7 +1088,6 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                     state.metrics.irq_traps += 1;
                     let maint_irq = state.maint_irq;
                     let hyp_timer_irq = state.hyp_timer_irq;
-                    let uart_irq = state.uart_irq;
                     let vm = state.partitions.get_mut(vm_id).expect("active partition exists");
                     let mut hw_lrs = hardware_lrs(cpu);
 
@@ -1136,7 +1110,7 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                         }
                     } else if irq == maint_irq {
                         vm.vgic.handle_maintenance_irq(vcpu_id, &mut hw_lrs);
-                        kick_mask |= sync_vm_uart_irq(vm, uart_irq, vcpu_idx);
+                        kick_mask |= sync_vm_uart_irq(vm, vcpu_idx);
                         vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
                     } else {
                         let outcome = handle_irq_trap(
@@ -1199,8 +1173,10 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             _ => {}
         }
 
-        let uart_irq = state.uart_irq;
-        let vm = state.partitions.get_mut(vm_id).expect("active partition exists");
+        let mut vm = state
+            .partitions
+            .get_mut(vm_id)
+            .expect("active partition exists");
         let outcome = handle_sync_trap_with_sgi(
             vm,
             vcpu_idx,
@@ -1210,7 +1186,19 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             |pcpu| kick_mask |= 1u32 << pcpu,
         );
 
-        kick_mask |= sync_vm_uart_irq(vm, uart_irq, vcpu_idx);
+        // Publish peer IRQs under the partition lock before updating the local
+        // LRs. Remote CPUs receive the same EL2 wakeup used by virtual SGIs.
+        if vm.vdev_bus.has_pending_ivshmem() {
+            state.metrics.ivshmem_doorbells += state
+                .partitions
+                .route_ivshmem_doorbells_with_kick(|pcpu| kick_mask |= 1u32 << pcpu);
+            vm = state
+                .partitions
+                .get_mut(vm_id)
+                .expect("active partition exists");
+        }
+
+        kick_mask |= sync_vm_uart_irq(vm, vcpu_idx);
 
         #[cfg(feature = "rk3588-qual")]
         if rtos_timer::reserved(cpu) {
@@ -1230,7 +1218,16 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
         vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
 
         match outcome {
-            TrapOutcome::Resume | TrapOutcome::AdvanceAndResume | TrapOutcome::Yield | TrapOutcome::Block => {}
+            TrapOutcome::Resume | TrapOutcome::AdvanceAndResume | TrapOutcome::Yield => {}
+            TrapOutcome::Block => {
+                // Each dual-OS vCPU owns its pCPU. We resume this same frame
+                // after standby or a trapped WFI, so finish the scheduler
+                // transition before remote IRQs check whether to kick it.
+                let key = taichu_core::VcpuKey::new(vm_id, vcpu_id);
+                state.sched.wake_vcpu(key).expect("active vCPU registered");
+                vm.vcpus[vcpu_idx].state =
+                    state.sched.vcpu_state(key).expect("active vCPU registered");
+            }
             TrapOutcome::PsciCpuOn { target_vcpu, .. } => {
                 if let Some(v) = vm.vcpus.get(target_vcpu.as_usize()) {
                     // The target is either starting EL2 or parked there after CPU_OFF.

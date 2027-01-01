@@ -72,28 +72,73 @@ require_cmd() {
     fi
 }
 
-update_sha256sums() {
-    mkdir -p "${OUT_DIR}"
-    if ! command -v sha256sum >/dev/null 2>&1; then
-        echo "[package_offline] WARN: sha256sum not found; skipping SHA256SUMS.txt." >&2
-        return 0
+hash_bundles() (
+    cd -- "$1"
+    local files=() f
+    shopt -s nullglob
+    for f in *.tar.gz *.tar.zst *.tar taichu-studio-linux-x86_64 taichu-studio-linux-aarch64; do
+        [[ -f "$f" ]] || continue
+        # Omit the previous generation of files about to be replaced.
+        if [[ -n "${2:-}" && -f "${2}/$f" ]]; then continue; fi
+        files+=("$f")
+    done
+    if [[ ${#files[@]} -gt 0 ]]; then
+        sha256sum -- "${files[@]}"
     fi
-    (
-        cd "${OUT_DIR}"
-        local files=()
-        local f
-        shopt -s nullglob
-        for f in *.tar.gz *.tar.zst *.tar taichu-studio-linux-x86_64 taichu-studio-linux-aarch64; do
-            [[ -f "$f" ]] || continue
-            files+=("${f}")
-        done
-        shopt -u nullglob
-        if [[ ${#files[@]} -gt 0 ]]; then
-            sha256sum "${files[@]}" > SHA256SUMS.txt
-            echo "[package_offline] Updated ${OUT_DIR}/SHA256SUMS.txt"
+)
+
+publish_bundles() (
+    # Keep all outputs of one invocation out of Studio's catalog until every
+    # build, export and checksum succeeds. Renames stay on the same filesystem.
+    require_cmd sha256sum
+    mkdir -p -- "$OUT_DIR"
+    local delivery staging file name
+    delivery="$(cd -- "$OUT_DIR" && pwd)"
+    staging="$(mktemp -d "$delivery/.delivery.XXXXXXXX")"
+    trap 'rm -rf -- "$staging"' EXIT
+    local OUT_DIR="$staging"
+    "$@"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9< "$delivery"
+        flock 9
+    fi
+    local staged=("$staging"/*) published=()
+    for file in "${staged[@]}"; do
+        name="${file##*/}"
+        [[ "$name" != *.sha256 ]] || continue
+        published+=("$name")
+        # An existing installation can have a per-file checksum as well as
+        # the shared catalog. Never leave one describing the prior version.
+        if [[ -f "$delivery/$name.sha256" && ! -f "$file.sha256" ]]; then
+            (cd -- "$staging" && sha256sum -- "$name" > "$name.sha256")
+            staged+=("$file.sha256")
         fi
-    )
-}
+    done
+    {
+        hash_bundles "$delivery" "$staging"
+        hash_bundles "$staging"
+    } > "$staging/SHA256SUMS.txt"
+    staged+=("$staging/SHA256SUMS.txt")
+    published+=("SHA256SUMS.txt")
+    for file in "${staged[@]}"; do
+        if [[ ! -s "$file" || -d "$delivery/${file##*/}" ]]; then
+            echo "[package_offline] Invalid bundle or destination: ${file##*/}" >&2
+            exit 1
+        fi
+    done
+    for file in "${staged[@]}"; do
+        mv -fT -- "$file" "$delivery/${file##*/}"
+    done
+    # Record the exact files while still holding the publication lock. Two
+    # concurrent clients may produce the same kind or even the same name.
+    if [[ "${TAICHU_DELIVERY_RECEIPT:-}" == 1 ]]; then
+        (cd -- "$delivery" && stat --printf='[taichu-delivery] %d:%i:%s %n\n' -- "${published[@]}")
+    fi
+    for name in "${published[@]}"; do
+        echo "[package_offline] Published $delivery/$name"
+    done
+    if [[ "$1" == cmd_all ]]; then cat "$delivery/SHA256SUMS.txt"; fi
+)
 
 cmd_vmm_bundle() (
     local target=qemu
@@ -141,7 +186,6 @@ cmd_vmm_bundle() (
 
     require_cmd tar
     require_cmd gzip
-    require_cmd sha256sum
 
     if [[ "${TAICHU_SDK_IN_CONTAINER:-0}" == "1" ]]; then
         CARGO_NET_OFFLINE=true "${SCRIPTS_DIR}/build/build_kernel.sh" "${kernel_args[@]}"
@@ -149,7 +193,6 @@ cmd_vmm_bundle() (
         "${SCRIPTS_DIR}/docker-env.sh" exec --offline ./scripts/build/build_kernel.sh "${kernel_args[@]}"
     fi
 
-    mkdir -p "${OUT_DIR}"
     local tmp_dir
     tmp_dir="$(mktemp -d "${OUT_DIR}/.package.XXXXXXXX")"
     trap 'rm -rf -- "${tmp_dir}"' EXIT
@@ -202,17 +245,14 @@ EOF
         sha256sum "${runtime_files[@]}" > SHA256SUMS.txt
     )
     local archive="${bundle_name}.tar.gz"
-    tar -C "${tmp_dir}" -czf "${tmp_dir}/${archive}" "${bundle_name}"
-    mv -f -- "${tmp_dir}/${archive}" "${OUT_DIR}/${archive}"
-    update_sha256sums
-    echo "[package_offline] Created VMM QEMU evaluation bundle: ${OUT_DIR}/${archive}"
+    tar -C "${tmp_dir}" -czf "${OUT_DIR}/${archive}" "${bundle_name}"
 )
 
 cmd_source_bundle() (
     require_cmd tar
     require_cmd gzip
 
-    mkdir -p "${OUT_DIR}" "${TAICHU_DIR}/out"
+    mkdir -p "${TAICHU_DIR}/out"
     local tmp_dir
     tmp_dir="$(mktemp -d "${TAICHU_DIR}/out/.package.XXXXXXXX")"
     trap 'rm -rf -- "${tmp_dir}"' EXIT
@@ -280,24 +320,15 @@ EOF
     fi
 
     local archive="${OUT_DIR}/${bundle_name}.tar.gz"
-    echo "[package_offline] Packing ${archive}..."
+    echo "[package_offline] Packing ${bundle_name}.tar.gz..."
     tar -C "${tmp_dir}" -czf "${archive}" "${bundle_name}"
-    update_sha256sums
-    echo "[package_offline] Created source bundle: ${archive}"
 )
 
 cmd_studio_bundle() (
     [[ $# -eq 0 ]] || { echo "Usage: $0 studio-bundle" >&2; exit 2; }
-    local studio_bin destination tmp
+    local studio_bin
     studio_bin="$("$SCRIPTS_DIR/resolve_studio.sh")"
-    mkdir -p "$OUT_DIR"
-    destination="$OUT_DIR/taichu-studio-linux-${ARCH}"
-    tmp="$(mktemp "$OUT_DIR/.studio.XXXXXXXX")"
-    trap 'rm -f -- "$tmp"' EXIT
-    install -m 755 "$studio_bin" "$tmp"
-    mv -f -- "$tmp" "$destination"
-    update_sha256sums
-    echo "[package_offline] Created standalone Studio: $destination"
+    install -m 755 "$studio_bin" "$OUT_DIR/taichu-studio-linux-${ARCH}"
 )
 
 cmd_docker_bundle() {
@@ -309,23 +340,16 @@ cmd_docker_bundle() {
         ext="tar.gz"
     fi
 
-    mkdir -p "${OUT_DIR}"
     if [[ "${TAICHU_OFFLINE:-}" != 1 ]]; then
         "${SCRIPTS_DIR}/docker-env.sh" build
     fi
-    "${SCRIPTS_DIR}/docker-env.sh" save "${OUT_DIR}/taichu-sdk-${VERSION}-linux-${ARCH}.${ext}"
-
-    update_sha256sums
+    TAICHU_DELIVERY_RECEIPT=0 "${SCRIPTS_DIR}/docker-env.sh" save "${OUT_DIR}/taichu-sdk-${VERSION}-linux-${ARCH}.${ext}"
 }
 
 cmd_all() {
     cmd_vmm_bundle
     cmd_source_bundle
     cmd_docker_bundle
-    echo "[package_offline] All offline delivery artifacts generated in ${OUT_DIR}:"
-    if [[ -f "${OUT_DIR}/SHA256SUMS.txt" ]]; then
-        cat "${OUT_DIR}/SHA256SUMS.txt"
-    fi
 }
 
 main() {
@@ -339,19 +363,19 @@ main() {
             usage
             ;;
         vmm-bundle)
-            cmd_vmm_bundle "$@"
+            publish_bundles cmd_vmm_bundle "$@"
             ;;
         source-bundle)
-            cmd_source_bundle "$@"
+            publish_bundles cmd_source_bundle "$@"
             ;;
         studio-bundle)
-            cmd_studio_bundle "$@"
+            publish_bundles cmd_studio_bundle "$@"
             ;;
         docker-bundle)
-            cmd_docker_bundle "$@"
+            publish_bundles cmd_docker_bundle "$@"
             ;;
         all)
-            cmd_all "$@"
+            publish_bundles cmd_all "$@"
             ;;
         *)
             echo "[package_offline] ERROR: Unknown command '${subcmd}'." >&2

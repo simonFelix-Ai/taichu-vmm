@@ -138,6 +138,64 @@ fn sgi_kicks_only_addressed_runnable_remote_pcpus() {
 }
 
 #[test]
+fn pending_doorbell_kicks_only_newly_enabled_remote_recipients() {
+    use taichu_arch::gicv3::gicd;
+
+    let cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    let mut sched = PriorityScheduler::new(4);
+    let mut mgr =
+        PartitionManager::create_all_from_config(&cfg, &mut alloc, &mut sched, 0).unwrap();
+    let telemetry = TelemetryRing::new(LogLevel::Info);
+    mgr.partitions[1].vcpus[1].state = VcpuState::Running;
+    mgr.partitions[0]
+        .vdev_bus
+        .dispatch_write(GuestPhysAddr::new(0xb100_000c), 4, 1 << 16)
+        .unwrap();
+    assert_eq!(
+        mgr.route_ivshmem_doorbells_with_kick(|_| panic!("disabled SPI")),
+        1
+    );
+
+    let vm = &mut mgr.partitions[1];
+    let mut write = |vm: &mut VmPartition, offset, val| {
+        let ipa = vm.vgic_gicd_base.as_u64() + offset as u64;
+        let mut frame = TrapFrame::new();
+        frame.esr_el2 = make_dabt_esr(true, 4, 1);
+        frame.hpfar_el2 = (ipa >> 12) << 4;
+        frame.far_el2 = ipa & 0xfff;
+        frame.x[1] = val;
+        let mut kicks = alloc::vec::Vec::new();
+        let outcome = handle_sync_trap_with_sgi(vm, 0, &mut frame, &mut sched, &telemetry, |cpu| {
+            kicks.push(cpu)
+        });
+        assert_eq!(outcome, TrapOutcome::AdvanceAndResume);
+        kicks
+    };
+    let route = gicd::IROUTER + 90 * 8;
+    let enable = gicd::ISENABLER + 8;
+    let bit = 1 << 26;
+    let group = gicd::CTLR_ENABLE_GRP1_NS as u64;
+    assert!(write(vm, route, 1).is_empty());
+    assert!(write(vm, gicd::CTLR, group).is_empty());
+    assert_eq!(write(vm, enable, bit), [3]); // VM1 vCPU1 is pinned to pCPU3
+    assert!(write(vm, enable, bit).is_empty());
+    assert!(write(vm, route, 0).is_empty()); // local refill
+    assert_eq!(write(vm, route, 1), [3]);
+    assert!(write(vm, route, 1).is_empty());
+    assert!(write(vm, gicd::CTLR, 0).is_empty());
+    assert_eq!(write(vm, gicd::CTLR, group), [3]);
+    assert!(write(vm, gicd::CTLR, group).is_empty());
+    assert!(write(vm, gicd::ICPENDR + 8, bit).is_empty());
+    assert_eq!(write(vm, gicd::ISPENDR + 8, bit), [3]);
+    assert!(write(vm, gicd::ISPENDR + 8, bit).is_empty());
+    vm.vcpus[1].state = VcpuState::Halted;
+    assert!(write(vm, gicd::ICENABLER + 8, bit).is_empty());
+    assert!(write(vm, enable, bit).is_empty());
+    assert!(vm.vgic.is_pending(VcpuId::new(1), IrqId::new(90)));
+}
+
+#[test]
 fn vendor_calls_require_hvc_and_an_exact_function_id() {
     let cfg = test_qemu_config();
     let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4020_0000), 1024).unwrap();

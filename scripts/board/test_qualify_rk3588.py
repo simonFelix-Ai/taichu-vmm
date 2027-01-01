@@ -283,7 +283,9 @@ class ProtocolTests(unittest.TestCase):
         board.linux.return_value = valid
         self.assertEqual(q.measure_ipc(board)["mb_s"], 33.554)
         for invalid in (valid[:40], valid.replace(b"16777216", b"16777"),
-                        valid.replace(b"2200", b"3200"), valid.replace(b"errors=0", b"errors=1")):
+                        valid.replace(b"2200", b"3200"), valid.replace(b"errors=0", b"errors=1"),
+                        valid.replace(b"500000000", b"500x00000"),
+                        valid.replace(b"errors=0", b"errors=1 errors=0"), valid + valid):
             board.linux.return_value = invalid
             with self.assertRaises(RuntimeError):
                 q.measure_ipc(board)

@@ -70,6 +70,62 @@ class SummaryTests(unittest.TestCase):
         report = s.summarize(DIGEST + log, "triple", 1)
         self.assertEqual(report["linux_throughput"]["verified_digests"], 6)
 
+    def test_windows_must_belong_to_the_measured_interval(self):
+        log = transcript("triple")
+        load = cpu_stats("load", "begin", 40, 10)
+        end = cpu_stats("load", "end", 61, 20)
+        last_status = "[FreeRTOS] status: tick=9000 queue_msgs=18\n"
+        for index, invalid in enumerate((
+            log.replace("RTLOAD_READY\n", ""),
+            log.replace("RTLOAD_ALIVE\nRTLOAD_STOPPED", "RTLOAD_STOPPED\nRTLOAD_ALIVE"),
+            log.replace(load, load + load),
+            log.replace(load, "").replace(end, load + end),
+            log.replace(end, "").replace("RTCASE load_1", end + "RTCASE load_1"),
+            log.replace("40.00 8.00", "20.00 8.00"),
+            log.replace("70.00 74.00", "58.00 62.00"),
+            log.replace("freq=24000000", "freq=2400000", 1),
+            log.replace("RTVERIFIED Triple\n", "") + "RTVERIFIED ThreadX\n",
+            log.replace(last_status, "").replace("RTSHA_READY\n", "RTSHA_READY\n" + last_status),
+            log + "[TXLAT] samples=2048 freq=24000000\n",
+        )):
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                s.summarize(invalid, "triple", 1)
+        # PowerShell may print its own markers directly after a prompt.
+        s.summarize(log.replace("RTCASE ", "/ # RTCASE ").replace("RTVERIFIED", "> RTVERIFIED"),
+                    "triple", 1)
+
+    def test_multi_window_serial_captures_with_status_details(self):
+        for mode, systems in s.RTOS.items():
+            log = transcript(mode)
+            for phase in ("idle", "load"):
+                marker = f"RTCASE {phase}_1"
+                window = log[log.index(marker):log.index(f"RTSTAT_{phase}_end_BEGIN")]
+                log = log.replace(window, "".join(
+                    window.replace(marker, f"/ # RTCASE {phase}_{i}") for i in range(1, 6)))
+            log = log.replace("queue_msgs=1\n", "queue_msgs=1 heap_free=64000 tasks=4\n")
+            with self.subTest(mode=mode):
+                report = s.summarize(log, mode, 5, throughput_trials=3)
+                self.assertEqual(report["timer_frequency_hz"], 24000000)
+                for phase in report["phases"].values():
+                    for system in systems:
+                        self.assertEqual(phase["results"][system]["samples"], 10240)
+
+    def test_published_summary_stays_with_its_log_when_the_latest_run_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            latest = Path(tmp) / "latest-triple.json"
+            runs = []
+            for name in ("run.aaaaaaaa", "run.bbbbbbbb"):
+                run = Path(tmp) / name
+                run.mkdir()
+                (run / "triple.log").write_text(transcript("triple"))
+                args = ["summarize_rk3588.py", str(run), "triple", "1", "0", "COM3"]
+                with patch("sys.argv", args):
+                    s.main()
+                self.assertIn(name, latest.read_text())
+                runs.append((run, latest.read_bytes()))
+            for run, report in runs:
+                self.assertEqual((run / "report.json").read_bytes(), report)
+
     def test_entire_missing_last_round_does_not_replace_the_last_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp) / "run"

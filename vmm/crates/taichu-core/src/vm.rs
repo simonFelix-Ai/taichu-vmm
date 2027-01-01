@@ -132,13 +132,6 @@ impl VmPartition {
         }
         let vmid = VmId::new(vm_cfg.id + 1);
 
-        // Region ends are exclusive. The last page below 2^39 still fits an L1 root.
-        let ipa_end = Self::max_ipa_end(vm_cfg, sys_cfg);
-        let levels = if ipa_end > (1u64 << TableLevels::Level3_39Bit.address_bits()) {
-            TableLevels::Level4_48Bit
-        } else {
-            TableLevels::Level3_39Bit
-        };
         // Collect device IRQs and ACLs before allocating translation tables.
         let mut passthrough_irqs = Vec::new();
         let mut acl_rules: Vec<SysRegAcl> = sys_cfg.default_sys_reg_acl.clone();
@@ -146,13 +139,9 @@ impl VmPartition {
             for &irq in &pdev.irqs {
                 passthrough_irqs.push(IrqId::new(irq));
             }
-            for rule in &pdev.sys_reg_acls {
-                if let Some(existing) = acl_rules.iter_mut().find(|r| r.reg_addr == rule.reg_addr) {
-                    *existing = rule.clone();
-                } else {
-                    acl_rules.push(rule.clone());
-                }
-            }
+            // Vsyscfg keeps the last rule per address. Device overrides must
+            // follow every platform default, including repeated addresses.
+            acl_rules.extend_from_slice(&pdev.sys_reg_acls);
         }
         for &irq in &vm_cfg.extra_irqs {
             passthrough_irqs.push(IrqId::new(irq));
@@ -177,7 +166,11 @@ impl VmPartition {
                         "IVSHMEM backing is misaligned for BAR2",
                     ));
                 }
-                let bdf = taichu_config::parse_bdf(&chan.peers[peer_pos].bdf).unwrap_or(0x0010);
+                let bdf = taichu_config::parse_bdf(&chan.peers[peer_pos].bdf)
+                    .ok_or(VmError::InvalidConfig("invalid IVSHMEM peer BDF"))?;
+                if !sys_cfg.platform.ecam_contains_bdf(bdf) {
+                    return Err(VmError::InvalidConfig("IVSHMEM BDF exceeds virtual ECAM"));
+                }
                 ivshm_mounts.push((
                     chan.name.as_str(),
                     peer_pos as u16,
@@ -195,6 +188,15 @@ impl VmPartition {
             .saturating_add(1)
             .clamp(64, taichu_arch::vgicv3::MAX_VGIC_IRQS);
         let mut vgic = VirtualGicV3::new(vcpu_count, max_irqs);
+        // Board descriptions may contain more SPIs than this kernel build supports.
+        let device_irq = |intid: u32| {
+            if intid as usize >= max_irqs {
+                return Err(VmError::InvalidConfig(
+                    "device INTID exceeds virtual GIC range",
+                ));
+            }
+            Ok(IrqId::new(intid))
+        };
         for &hirq in &passthrough_irqs {
             if !vgic.map_hw_irq(VcpuId::BSP, hirq, hirq) {
                 return Err(VmError::InvalidConfig(
@@ -207,7 +209,7 @@ impl VmPartition {
         let mut vdev_bus = VdevBus::new();
         if vm_cfg.virtual_pl011 {
             let uart_base = GuestPhysAddr::new(sys_cfg.platform.uart.base_addr);
-            let uart_irq = IrqId::new(sys_cfg.platform.uart.irq);
+            let uart_irq = device_irq(sys_cfg.platform.uart.irq)?;
             vdev_bus.register(VdevSlot::Pl011(Vpl011::new(uart_base, uart_irq)))?;
         }
         if !acl_rules.is_empty() {
@@ -223,7 +225,7 @@ impl VmPartition {
                 ivshm_mounts.into_iter().enumerate()
             {
                 let bar0 = bar0_base + (idx as u64) * IvshmemChannelConfig::BAR0_SIZE;
-                let irq = IrqId::new(90 + (idx as u32));
+                let irq = device_irq(IvshmemChannelConfig::doorbell_irq(idx))?;
                 vpci.add_function(VpciFunction::ivshmem(bdf, bar0, shmem_pa, shmem_sz as u32));
                 vdev_bus.register(VdevSlot::Ivshmem(IvshmemDevice::new(
                     cname,
@@ -239,7 +241,7 @@ impl VmPartition {
 
         for (idx, vdev) in vm_cfg.virtio_devices.iter().enumerate() {
             let mmio_base = vdev.effective_mmio_base(idx);
-            let irq = IrqId::new(vdev.irq.unwrap_or(72 + (idx as u32)));
+            let irq = device_irq(vdev.effective_irq(idx))?;
             vdev_bus.register(VdevSlot::VirtioTrap(VirtioMmioTrap::new(
                 vdev.name.clone(),
                 vmid,
@@ -248,6 +250,17 @@ impl VmPartition {
                 vdev.kind,
             )))?;
         }
+
+        // Traps have no Stage-2 leaves but their IPAs must still fit the walk.
+        // Region ends are exclusive, so a window ending at 2^39 fits an L1 root.
+        let ipa_end = Self::max_ipa_end(vm_cfg, sys_cfg).max(vdev_bus.end_ipa());
+        let levels = if ipa_end > (1u64 << TableLevels::Level4_48Bit.address_bits()) {
+            return Err(MmuError::AddressOverflow.into());
+        } else if ipa_end > (1u64 << TableLevels::Level3_39Bit.address_bits()) {
+            TableLevels::Level4_48Bit
+        } else {
+            TableLevels::Level3_39Bit
+        };
 
         // Initialize static pCPU-pinned vCPUs (reserve priority 255 for IDLE).
         let priority = vm_cfg.priority.min(crate::sched::MAX_GUEST_PRIORITY as u32) as u8;
@@ -389,6 +402,23 @@ impl VmPartition {
         self.lifecycle = VmLifecycleState::Shutdown;
     }
 
+    /// Reflect this partition's PL011 level in the virtual GIC. A partition
+    /// without a UART owns no such SPI, and IRQ zero means polling only.
+    pub fn sync_uart_irq(&mut self) -> Option<VcpuId> {
+        let uart = self.vdev_bus.pl011()?;
+        let irq = uart.irq();
+        if !irq.is_spi() {
+            return None;
+        }
+        if uart.is_irq_asserted() {
+            self.vgic.inject_irq(VcpuId::BSP, irq, None);
+            Some(self.vgic.spi_target(irq))
+        } else {
+            self.vgic.clear_pending(VcpuId::BSP, irq);
+            None
+        }
+    }
+
     /// Handles a guest Data Abort targeting virtual `GICD` or `GICR` MMIO if `ipa` matches
     /// without straddling the region end.
     pub fn try_vgic_read(&self, vcpu_id: VcpuId, ipa: GuestPhysAddr, size: u8) -> Option<u64> {
@@ -422,6 +452,16 @@ impl VmPartition {
     /// Handles a guest MMIO write targeting virtual `GICD` or `GICR` if `ipa` matches
     /// without straddling the region end.
     pub fn try_vgic_write(&mut self, ipa: GuestPhysAddr, size: u8, val: u64) -> bool {
+        self.try_vgic_write_with_targets(ipa, size, val, |_| {})
+    }
+
+    pub(crate) fn try_vgic_write_with_targets(
+        &mut self,
+        ipa: GuestPhysAddr,
+        size: u8,
+        val: u64,
+        mut on_target: impl FnMut(&Vcpu),
+    ) -> bool {
         let addr = ipa.as_u64();
         let Some(access_end) = addr.checked_add(size as u64) else {
             return false;
@@ -429,8 +469,16 @@ impl VmPartition {
         let gicd_start = self.vgic_gicd_base.as_u64();
         let gicd_end = gicd_start.saturating_add(self.vgic_gicd_size);
         if addr >= gicd_start && access_end <= gicd_end {
-            self.vgic
-                .emulate_gicd_write((addr - gicd_start) as usize, size, val);
+            self.vgic.emulate_gicd_write_with_targets(
+                (addr - gicd_start) as usize,
+                size,
+                val,
+                |i| {
+                    if let Some(vcpu) = self.vcpus.get(i) {
+                        on_target(vcpu);
+                    }
+                },
+            );
             return true;
         }
 
@@ -449,6 +497,15 @@ impl VmPartition {
 
     fn max_ipa_end(vm_cfg: &VmConfig, sys_cfg: &HyperSystemConfig) -> u64 {
         let mut max_end = 0u64;
+        let gic = &sys_cfg.platform.gic;
+        for (base, len) in [
+            (gic.gicd_base, gic.gicd_size),
+            (gic.gicr_base, gic.gicr_size),
+        ] {
+            if len != 0 {
+                max_end = max_end.max(base.saturating_add(len));
+            }
+        }
         for m in &vm_cfg.memory {
             max_end = max_end.max(m.guest_end().unwrap_or(u64::MAX));
         }
@@ -592,6 +649,12 @@ impl PartitionManager {
     /// Routes all pending IVSHMEM doorbells between peer VMs and injects virtual IRQs into
     /// target peer `VirtualGicV3` instances. Returns the number of doorbells delivered.
     pub fn route_ivshmem_doorbells(&mut self) -> usize {
+        self.route_ivshmem_doorbells_with_kick(|_| {})
+    }
+
+    /// As above, also reporting runnable physical targets for an EL2 wakeup.
+    /// The caller sends the kicks after publishing the interrupt state.
+    pub fn route_ivshmem_doorbells_with_kick(&mut self, mut kick: impl FnMut(u32)) -> usize {
         let mut outbound: Vec<IvshmemDoorbellEvent> = Vec::new();
         for vm in &mut self.partitions {
             for ivshm in vm.vdev_bus.ivshmem_devices_mut() {
@@ -599,20 +662,34 @@ impl PartitionManager {
             }
         }
         let mut delivered = 0usize;
-        for ev in outbound {
-            for vm in &mut self.partitions {
-                let mut inject_irq = None;
-                for ivshm in vm.vdev_bus.ivshmem_devices_mut() {
-                    if ivshm.channel_name() == ev.channel_name
-                        && ivshm.peer_id() == ev.target_peer
+        for vm in &mut self.partitions {
+            if matches!(
+                vm.lifecycle,
+                VmLifecycleState::Shutdown | VmLifecycleState::Faulted
+            ) {
+                continue;
+            }
+            for ivshm in vm.vdev_bus.ivshmem_devices_mut() {
+                let mut count = ivshm.take_unmasked_vectors().count_ones() as usize;
+                for ev in &outbound {
+                    if ivshm.peer_id() == ev.target_peer
+                        && ivshm.channel_name() == ev.channel_name
                         && ivshm.receive_doorbell(ev.vector_id)
                     {
-                        inject_irq = Some(ivshm.irq());
+                        count += 1;
                     }
                 }
-                if let Some(irq) = inject_irq {
-                    vm.vgic.inject_irq(VcpuId::BSP, irq, None);
-                    delivered += 1;
+                let irq = ivshm.irq();
+                if count != 0 && vm.vgic.inject_irq(VcpuId::BSP, irq, None) {
+                    delivered += count;
+                    if !vm.vgic.spi_delivery_enabled(irq) {
+                        continue;
+                    }
+                    let target = vm.vgic.spi_target(irq);
+                    if let Some(vcpu) = vm.vcpus.get(target.as_usize()).filter(|v| v.is_runnable())
+                    {
+                        kick(vcpu.pcpu_id);
+                    }
                 }
             }
         }

@@ -84,6 +84,18 @@ exit "$EXIT"
                 with self.subTest(dual=dual, status=status):
                     self.replay(dual, log, status, success=status == 0)
 
+    def test_timeout_keeps_emulator_in_the_callers_job_group(self):
+        # A job manager cancels a runner and its children as one process group.
+        qemu = self.root / "qemu-system-aarch64"
+        qemu.write_text("""#!/bin/sh
+python3 -S -c 'import os; print(os.getpgrp())' > emulator-group
+cat transcript
+""")
+        for dual, log in ((False, SMOKE), (True, DUAL)):
+            with self.subTest(dual=dual):
+                self.replay(dual, log, success=True)
+                self.assertEqual(int((self.root / "emulator-group").read_text()), os.getpgrp())
+
     def test_qemu_can_exit_zero_after_external_termination(self):
         message = "qemu-system-aarch64: terminating on signal 15 from pid 123 (python3)\n"
         for dual, log in ((False, SMOKE), (True, DUAL)):

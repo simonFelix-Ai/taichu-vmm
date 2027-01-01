@@ -166,7 +166,7 @@ cmd_build() {
     build_image "${engine}" "${target}" "${image}" "${extra_args[@]}"
 }
 
-cmd_save() {
+cmd_save() (
     local engine
     engine="$(detect_engine)"
     local target="sdk"
@@ -198,26 +198,59 @@ cmd_save() {
     esac
 
     ensure_image "${engine}" "${target}" "${image}"
-    mkdir -p "$(dirname "${out_file}")"
+    local directory name staging
+    directory="$(dirname -- "${out_file}")"
+    name="$(basename -- "${out_file}")"
+    mkdir -p -- "$directory"
+    staging="$(mktemp -d "$directory/.save.XXXXXXXX")"
+    trap 'rm -rf -- "$staging"' EXIT
 
     echo "[docker-env] Exporting '${image}' -> ${out_file}..."
     if [[ "${out_file}" == *.zst ]]; then
-        "${engine}" save "${image}" | zstd -T0 -10 -q -f -o "${out_file}"
+        "${engine}" save "${image}" | zstd -T0 -10 -q -f -o "$staging/$name"
     elif [[ "${out_file}" == *.tar.gz || "${out_file}" == *.tgz ]]; then
-        "${engine}" save "${image}" | gzip -c > "${out_file}"
+        "${engine}" save "${image}" | gzip -c > "$staging/$name"
     else
-        "${engine}" save -o "${out_file}" "${image}"
+        "${engine}" save -o "$staging/$name" "${image}"
     fi
 
-    if command -v sha256sum >/dev/null 2>&1; then
-        (
-            cd "$(dirname "${out_file}")"
-            sha256sum "$(basename "${out_file}")" > "$(basename "${out_file}").sha256"
-        )
-        echo "[docker-env] Checksum written: ${out_file}.sha256"
+    # Neither the compressor nor a failed save may truncate a usable SDK.
+    # Compute the sidecar using the final basename before publishing either.
+    (cd -- "$staging" && sha256sum -- "$name" > "$name.sha256")
+    if command -v flock >/dev/null 2>&1; then
+        exec 9< "$directory"
+        flock 9
     fi
+    if [[ -d "$out_file" || -d "$out_file.sha256" ]]; then
+        echo "[docker-env] Output file or checksum is a directory: $out_file" >&2
+        exit 1
+    fi
+    # package_offline may have catalogued an earlier standalone SDK save.
+    # Only refresh this archive's existing entry, never unrelated checksums.
+    local published=("$name") sums="$directory/SHA256SUMS.txt"
+    local line checksum update=false
+    if [[ -f "$sums" && ! -L "$sums" ]]; then
+        checksum="$(<"$staging/$name.sha256")"
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^\\?[[:xdigit:]]{64}'  ' && "${line#*  }" == "${checksum#*  }" ]]; then
+                line="$checksum"
+                update=true
+            fi
+            printf '%s\n' "$line"
+        done < "$sums" > "$staging/SHA256SUMS.txt"
+    fi
+    mv -fT -- "$staging/$name" "$out_file"
+    mv -fT -- "$staging/$name.sha256" "$out_file.sha256"
+    if "$update"; then
+        mv -fT -- "$staging/SHA256SUMS.txt" "$sums"
+        published+=("SHA256SUMS.txt")
+    fi
+    if [[ "${TAICHU_DELIVERY_RECEIPT:-}" == 1 ]]; then
+        (cd -- "$directory" && stat --printf='[taichu-delivery] %d:%i:%s %n\n' -- "${published[@]}")
+    fi
+    echo "[docker-env] Checksum written: ${out_file}.sha256"
     echo "[docker-env] Saved offline image: ${out_file}"
-}
+)
 
 cmd_load() {
     local engine

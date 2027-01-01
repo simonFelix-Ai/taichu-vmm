@@ -59,6 +59,43 @@ pub trait MmioDevice: Send {
     fn write(&mut self, offset: u64, size: u8, val: u64) -> Result<(), VdevError>;
 }
 
+/// Byte lanes of an aligned little-endian access within one 32-bit MMIO register.
+struct Reg32Access {
+    shift: u32,
+    mask: u32,
+}
+
+impl Reg32Access {
+    fn new(offset: u64, size: u8, limit: u64) -> Result<Self, VdevError> {
+        if !matches!(size, 1 | 2 | 4) {
+            return Err(VdevError::InvalidSize(size));
+        }
+        if offset & (size as u64 - 1) != 0
+            || offset
+                .checked_add(size as u64)
+                .map_or(true, |end| end > limit)
+        {
+            return Err(VdevError::InvalidOffset(offset));
+        }
+        Ok(Self {
+            shift: ((offset & 3) * 8) as u32,
+            mask: u32::MAX >> (32 - u32::from(size) * 8),
+        })
+    }
+
+    fn read(&self, reg: u32) -> u64 {
+        ((reg >> self.shift) & self.mask) as u64
+    }
+
+    fn bits(&self, val: u64) -> u32 {
+        (val as u32 & self.mask) << self.shift
+    }
+
+    fn merge(&self, reg: u32, val: u64) -> u32 {
+        (reg & !(self.mask << self.shift)) | self.bits(val)
+    }
+}
+
 // ============================================================================
 // Vpl011: Virtual ARM PrimeCell PL011 UART
 // ============================================================================
@@ -191,18 +228,9 @@ impl MmioDevice for Vpl011 {
     #[inline]
     fn read(&mut self, offset: u64, size: u8) -> Result<u64, VdevError> {
         const PRIMECELL_IDS: [u32; 8] = [0x11, 0x10, 0x14, 0x00, 0x0D, 0xF0, 0x05, 0xB1];
-        if !matches!(size, 1 | 2 | 4) {
-            return Err(VdevError::InvalidSize(size));
-        }
-        if (offset & (size as u64 - 1)) != 0
-            || offset
-                .checked_add(size as u64)
-                .map_or(true, |e| e > self.size)
-        {
-            return Err(VdevError::InvalidOffset(offset));
-        }
-        let val = match offset as usize {
-            pl011_reg::DR => {
+        let lanes = Reg32Access::new(offset, size, self.size)?;
+        let val = match (offset & !3) as usize {
+            pl011_reg::DR if lanes.shift == 0 => {
                 let b = self.rx_fifo.pop_front().unwrap_or(0);
                 if self.rx_fifo.is_empty() {
                     self.ris &= !(Self::INT_RX | Self::INT_RT);
@@ -222,26 +250,15 @@ impl MmioDevice for Vpl011 {
             0xFE0..=0xFFC if (offset & 3) == 0 => PRIMECELL_IDS[((offset - 0xFE0) >> 2) as usize],
             _ => 0,
         };
-        let mask = u32::MAX >> (32 - (size as u32) * 8);
-        Ok((val & mask) as u64)
+        Ok(lanes.read(val))
     }
 
     #[inline]
     fn write(&mut self, offset: u64, size: u8, val: u64) -> Result<(), VdevError> {
-        if !matches!(size, 1 | 2 | 4) {
-            return Err(VdevError::InvalidSize(size));
-        }
-        if (offset & (size as u64 - 1)) != 0
-            || offset
-                .checked_add(size as u64)
-                .map_or(true, |e| e > self.size)
-        {
-            return Err(VdevError::InvalidOffset(offset));
-        }
-        let v = val as u32;
-        match offset as usize {
-            pl011_reg::DR => {
-                let byte = (v & 0xFF) as u8;
+        let lanes = Reg32Access::new(offset, size, self.size)?;
+        match (offset & !3) as usize {
+            pl011_reg::DR if lanes.shift == 0 => {
+                let byte = val as u8;
                 self.ris |= Self::INT_TX;
                 if let Some(hook) = self.tx_hook {
                     hook(byte);
@@ -252,14 +269,14 @@ impl MmioDevice for Vpl011 {
                     self.tx_fifo.push_back(byte);
                 }
             }
-            pl011_reg::IBRD => self.ibrd = v & 0xFFFF,
-            pl011_reg::FBRD => self.fbrd = v & 0x3F,
-            pl011_reg::LCR_H => self.lcr_h = v & 0xFF,
-            pl011_reg::CR => self.cr = v & 0xFFFF,
-            pl011_reg::IFLS => self.ifls = v & 0x3F,
-            pl011_reg::IMSC => self.imsc = v & 0x7FF,
-            pl011_reg::ICR => self.ris &= !v,
-            pl011_reg::DMACR => self.dmacr = v & 0x7,
+            pl011_reg::IBRD => self.ibrd = lanes.merge(self.ibrd, val) & 0xFFFF,
+            pl011_reg::FBRD => self.fbrd = lanes.merge(self.fbrd, val) & 0x3F,
+            pl011_reg::LCR_H => self.lcr_h = lanes.merge(self.lcr_h, val) & 0xFF,
+            pl011_reg::CR => self.cr = lanes.merge(self.cr, val) & 0xFFFF,
+            pl011_reg::IFLS => self.ifls = lanes.merge(self.ifls, val) & 0x3F,
+            pl011_reg::IMSC => self.imsc = lanes.merge(self.imsc, val) & 0x7FF,
+            pl011_reg::ICR => self.ris &= !lanes.bits(val),
+            pl011_reg::DMACR => self.dmacr = lanes.merge(self.dmacr, val) & 0x7,
             _ => {}
         }
         Ok(())
@@ -649,6 +666,8 @@ pub struct VpciFunction {
 }
 
 impl VpciFunction {
+    const STATUS_W1C: u16 = 0xF900;
+
     /// Creates an IVSHMEM virtual PCI device (`1AF4:1110`, class `0x058000` RAM controller).
     pub fn ivshmem(bdf: u16, bar0_base: u64, bar2_shmem_base: u64, bar2_size: u32) -> Self {
         let mut bars = [VpciBar::default(); 6];
@@ -739,7 +758,7 @@ impl VpciFunction {
         match reg_aligned {
             0x04 => {
                 self.command = (val as u16) & 0x0547;
-                self.status &= !(((val >> 16) as u16) & 0xF900);
+                self.status &= !(((val >> 16) as u16) & Self::STATUS_W1C);
             }
             0x10..=0x24 => {
                 let idx = ((reg_aligned - 0x10) / 4) as usize;
@@ -846,20 +865,6 @@ impl Vpci {
     pub const MAX_ECAM_SIZE: u64 = 1u64 << 28;
 
     #[inline(always)]
-    fn validate_ecam_access(&self, offset: u64, size: u8) -> Result<(), VdevError> {
-        if !matches!(size, 1 | 2 | 4) {
-            return Err(VdevError::InvalidSize(size));
-        }
-        let limit = self.size.min(Self::MAX_ECAM_SIZE);
-        if (offset & (size as u64 - 1)) != 0
-            || offset.checked_add(size as u64).map_or(true, |e| e > limit)
-        {
-            return Err(VdevError::InvalidOffset(offset));
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
     fn decode_ecam(offset: u64) -> (u16, u16) {
         let bus = ((offset >> 20) & 0xFF) as u16;
         let dev = ((offset >> 15) & 0x1F) as u16;
@@ -885,20 +890,18 @@ impl MmioDevice for Vpci {
 
     #[inline]
     fn read(&mut self, offset: u64, size: u8) -> Result<u64, VdevError> {
-        self.validate_ecam_access(offset, size)?;
-        let mask = u32::MAX >> (32 - (size as u32) * 8);
+        let lanes = Reg32Access::new(offset, size, self.size.min(Self::MAX_ECAM_SIZE))?;
         let (bdf, reg) = Self::decode_ecam(offset);
         let Some(idx) = self.find_func_idx(bdf) else {
-            return Ok(mask as u64);
+            return Ok(lanes.read(u32::MAX));
         };
         let dword = self.functions[idx].read_dword(reg & !0x3);
-        let shift = (reg & 0x3) * 8;
-        Ok(((dword >> shift) & mask) as u64)
+        Ok(lanes.read(dword))
     }
 
     #[inline]
     fn write(&mut self, offset: u64, size: u8, val: u64) -> Result<(), VdevError> {
-        self.validate_ecam_access(offset, size)?;
+        let lanes = Reg32Access::new(offset, size, self.size.min(Self::MAX_ECAM_SIZE))?;
         let (bdf, reg) = Self::decode_ecam(offset);
         let Some(idx) = self.find_func_idx(bdf) else {
             return Ok(());
@@ -908,11 +911,12 @@ impl MmioDevice for Vpci {
         if size == 4 {
             dev.write_dword(aligned, val as u32);
         } else {
-            let cur = dev.read_dword(aligned);
-            let shift = (reg & 0x3) * 8;
-            let mask = u32::MAX >> (32 - (size as u32) * 8);
-            let merged = (cur & !(mask << shift)) | (((val as u32) & mask) << shift);
-            dev.write_dword(aligned, merged);
+            let mut cur = dev.read_dword(aligned);
+            if aligned == 0x04 {
+                // Preserve command bytes, but never replay unrelated write-one-to-clear bits.
+                cur &= !(u32::from(VpciFunction::STATUS_W1C) << 16);
+            }
+            dev.write_dword(aligned, lanes.merge(cur, val));
         }
         Ok(())
     }
@@ -945,6 +949,7 @@ pub struct IvshmemDevice {
     irq: IrqId,
     int_mask: u32,
     int_status: u32,
+    deferred: u32,
     pending_doorbells: VecDeque<IvshmemDoorbellEvent>,
 }
 
@@ -980,6 +985,7 @@ impl IvshmemDevice {
             irq,
             int_mask: 0,
             int_status: 0,
+            deferred: 0,
             pending_doorbells: VecDeque::new(),
         }
     }
@@ -1004,7 +1010,8 @@ impl IvshmemDevice {
         &self.channel_name
     }
 
-    /// Delivers an incoming doorbell interrupt vector (`0..32`) from a peer VM.
+    /// Latches an incoming doorbell vector. Only this vector's mask determines
+    /// whether an interrupt should be injected immediately.
     /// Out-of-range vector IDs (`>= 32`) are rejected without aliasing bit 31.
     pub fn receive_doorbell(&mut self, vector_id: u16) -> bool {
         if vector_id >= Self::MAX_VECTORS {
@@ -1012,7 +1019,19 @@ impl IvshmemDevice {
         }
         let bit = 1u32 << vector_id;
         self.int_status |= bit;
-        (self.int_status & !self.int_mask) != 0
+        if self.int_mask & bit != 0 {
+            self.deferred |= bit;
+            return false;
+        }
+        self.deferred &= !bit;
+        true
+    }
+
+    /// Return previously masked notifications exactly once on unmask.
+    pub(crate) fn take_unmasked_vectors(&mut self) -> u32 {
+        let released = self.deferred & !self.int_mask;
+        self.deferred &= self.int_mask;
+        released
     }
 
     /// Validates `target_peer < max_peers` and `vector_id < 32` and queues a doorbell ring,
@@ -1060,17 +1079,8 @@ impl MmioDevice for IvshmemDevice {
 
     #[inline]
     fn read(&mut self, offset: u64, size: u8) -> Result<u64, VdevError> {
-        if !matches!(size, 1 | 2 | 4) {
-            return Err(VdevError::InvalidSize(size));
-        }
-        if (offset & (size as u64 - 1)) != 0
-            || offset
-                .checked_add(size as u64)
-                .map_or(true, |e| e > self.size)
-        {
-            return Err(VdevError::InvalidOffset(offset));
-        }
-        let val = match offset {
+        let lanes = Reg32Access::new(offset, size, self.size)?;
+        let val = match offset & !3 {
             Self::REG_INT_MASK => self.int_mask,
             Self::REG_INT_STATUS => self.int_status,
             Self::REG_ID => self.peer_id as u32,
@@ -1078,29 +1088,23 @@ impl MmioDevice for IvshmemDevice {
             Self::REG_DOORBELL => 0,
             _ => 0,
         };
-        let mask = u32::MAX >> (32 - (size as u32) * 8);
-        Ok((val & mask) as u64)
+        Ok(lanes.read(val))
     }
 
     fn write(&mut self, offset: u64, size: u8, val: u64) -> Result<(), VdevError> {
-        if !matches!(size, 1 | 2 | 4) {
-            return Err(VdevError::InvalidSize(size));
-        }
-        if (offset & (size as u64 - 1)) != 0
-            || offset
-                .checked_add(size as u64)
-                .map_or(true, |e| e > self.size)
-        {
-            return Err(VdevError::InvalidOffset(offset));
-        }
-        let v32 = val as u32;
-        match offset {
-            Self::REG_INT_MASK => self.int_mask = v32,
-            Self::REG_INT_STATUS => self.int_status &= !v32,
+        let lanes = Reg32Access::new(offset, size, self.size)?;
+        match offset & !3 {
+            Self::REG_INT_MASK => self.int_mask = lanes.merge(self.int_mask, val),
+            Self::REG_INT_STATUS => {
+                let clear = lanes.bits(val);
+                self.int_status &= !clear;
+                self.deferred &= !clear;
+            }
             Self::REG_DOORBELL => {
                 if size != 4 {
                     return Err(VdevError::InvalidSize(size));
                 }
+                let v32 = val as u32;
                 let vector_id = (v32 & 0xFFFF) as u16;
                 let target_peer = ((v32 >> 16) & 0xFFFF) as u16;
                 self.ring_doorbell(target_peer, vector_id);
@@ -1292,9 +1296,16 @@ impl MmioDevice for VirtioMmioTrap {
             0x024 => self.driver_features_sel = v,
             0x030 => self.queue_sel = v,
             0x038 if q < Self::MAX_QUEUES => self.queue_num[q] = v,
-            0x044 if q < Self::MAX_QUEUES => self.queue_ready[q] = v & 1,
+            0x044 if q < Self::MAX_QUEUES => {
+                self.queue_ready[q] = v & 1;
+                if self.queue_ready[q] == 0 {
+                    self.pending_kicks
+                        .retain(|kick| kick.queue_index as usize != q);
+                }
+            }
             0x050 => {
                 if (v as usize) < Self::MAX_QUEUES
+                    && self.queue_ready[v as usize] != 0
                     && self.pending_kicks.len() < Self::MAX_PENDING_KICKS
                 {
                     self.pending_kicks.push_back(VirtioQueueKick {
@@ -1463,6 +1474,12 @@ impl VdevBus {
         self.devices.is_empty()
     }
 
+    /// Exclusive end of the highest trap. Registration keeps the ranges sorted,
+    /// non-overlapping and checks the end address before insertion.
+    pub(crate) fn end_ipa(&self) -> u64 {
+        self.ranges.last().map_or(0, |(base, len)| base + len)
+    }
+
     #[inline(always)]
     fn find_device_idx(&mut self, addr: u64, size: u8) -> Result<(usize, u64), VdevError> {
         if size == 0 || size > 8 || (size & (size - 1)) != 0 {
@@ -1564,6 +1581,14 @@ impl VdevBus {
         self.devices.iter_mut().filter_map(|s| match s {
             VdevSlot::Ivshmem(i) => Some(i),
             _ => None,
+        })
+    }
+
+    /// A guest trap may have queued a notification or unmasked a latched vector.
+    pub fn has_pending_ivshmem(&self) -> bool {
+        self.devices.iter().any(|slot| {
+            matches!(slot, VdevSlot::Ivshmem(dev)
+                if !dev.pending_doorbells.is_empty() || dev.deferred & !dev.int_mask != 0)
         })
     }
 

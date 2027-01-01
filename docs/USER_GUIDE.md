@@ -57,6 +57,8 @@
    - **Studio 单文件**（`./scripts/package_offline.sh studio-bundle`）：将当前选中的程序复制到 `out/dist/taichu-studio-linux-<架构>`，可复制到同架构 Linux 直接执行。校验值写入 `SHA256SUMS.txt`，授权文件通过 `licenses` 子命令查看。内核另用 `vmm-bundle` 交付。
    - **离线 Docker 镜像包**（`./scripts/package_offline.sh docker-bundle`）可导出完整 VMM SDK 镜像。默认先构建镜像。`TAICHU_OFFLINE=1` 时，`docker-bundle` 和 `all` 直接导出本地 `TAICHU_IMAGE`，请提前核对镜像版本。严格离线时，`prepare-guests --force` 使用已有缓存重新生成 Guest 文件。
 
+打包需要 `sha256sum`。脚本在输出目录中暂存本次交付的全部文件，构建、压缩或校验失败时保留上一版。请预留新旧两版同时占用的磁盘空间。在 Linux 上安装 `flock` 后，同一目录的多个发布进程会依次替换文件，最后更新 `SHA256SUMS.txt`。单个文件通过重命名替换，整个目录分步更新。若发布过程中断，请重新执行打包，待写入结束后在交付目录运行 `sha256sum -c SHA256SUMS.txt` 再分发。
+
 > **WSL / Linux Docker 凭证辅助提示**：若宿主机 `~/.docker/config.json` 中残留 Windows Docker Desktop 遗留字段 `"credsStore": "desktop.exe"`，原生 `docker build`/`run` 可能报错找不到凭证程序；Studio 构建与交付中心会自动隔离处理该问题，手动排查请参阅第 9.2 节 Q6。
 
 ---
@@ -150,7 +152,11 @@ cargo test --offline --locked -p taichu-config --test boot_policy
 
 第一项通过 QMP 读取物理内存，按 ELF 段边界检查所有 EL2 叶子描述符。它还会编译带 `qemu-ipa48` 特性的验证镜像，用 `-cpu max` 从 IPA `0x8050080000` 运行位于 PA `0x50080000` 的程序，并检查 Cortex-A53 在进入同一 Guest 前拒绝 48 位页表。该测试镜像在安装 Stage-2 后、进入 EL1 前用 `AT S12E1R` 检查大页拆分、取消映射、重新绑定和恢复。后两项覆盖页表回收顺序、部分失败、低内存拆块及物理资源准入。
 
-无需外部 Guest 镜像即可执行定时器回归。下面的命令在 SDK 中编译双系统内核，并运行两次独立的 EL1 测试。第一次让定时器先到期，再启用虚拟 GIC 的 PPI 27，验证取消定时器、两次本核启用和一次跨核启用，覆盖 Linux 热插拔上线时可能发生的先后顺序。第二次让槽位 2 在定时器中断延迟投递期间退出，通过 QMP 读回物理 GIC 的使能位，确认卸载后已恢复该中断。
+下面的命令在 SDK 中编译双系统内核，运行三次独立的 EL1 中断测试，无需外部 Guest 镜像。
+
+1. 让定时器先到期，再启用虚拟 GIC 的 PPI 27，验证取消定时器、两次本核启用和一次跨核启用，覆盖 Linux 热插拔上线时可能发生的先后顺序。
+2. 让槽位 2 在定时器中断延迟投递期间退出，通过 QMP 读回物理 GIC 的使能位，确认卸载后已恢复该中断。
+3. 两个 VM 通过 IVSHMEM 往返通知 16 轮。VM0 写入 MMIO 门铃，VM1 调用 `IVSHMEM_NOTIFY` 回复。双方核对中断号和向量并写 1 清除状态。探针还检查待机恢复、解除向量屏蔽、目标 vCPU 上线前已有挂起中断，以及其他 vCPU 重新启用 SPI 这四种投递顺序。
 
 ```bash
 ./scripts/docker-env.sh exec --offline python3 -B scripts/qemu/test_timer_ppi.py --build
@@ -453,12 +459,16 @@ printf '%s\n' \
 | | `UART_ZERO_BASE` | `Warning` | 平台 UART 基址为 `0x0`。 |
 | | `IRQ_OUT_OF_RANGE` | `Error` | 直通中断不在有效物理 SPI 范围 `[32..=max_spi_irq]` 内。 |
 | | `IRQ_CONFLICT` | `Error` | 同一物理 SPI 被多个 VM 或平台串口/SMMU 重复占用。 |
+| | `VIRTUAL_IRQ_OUT_OF_RANGE` | `Error` | VirtIO 或 IVSHMEM 门铃使用了平台范围外的 SPI。还需确认目标内核的虚拟 GIC 容量。 |
+| | `VIRTUAL_IRQ_CONFLICT` | `Error` | 同一 VM 中，门铃、VirtIO、虚拟串口或直映中断占用相同的虚拟 IRQ。不同 VM 可以复用虚拟 IRQ 号。 |
 | **MMIO 与 ACL** | `MMIO_OVERLAP` | `Error` | 同一物理设备 MMIO 区域被分配给多个直通设备/VM。 |
 | | `ACL_ZERO_REG_ADDR` / `ACL_UNALIGNED_REG_ADDR` | `Error` | `SysRegAcl.reg_addr` 为 0 或未按 4 字节对齐。 |
 | | `ACL_CONFLICTING_HL_MASKS` | `Error` | `set_only_mask`（`h_mask`）与 `clear_only_mask`（`l_mask`）存在重叠比特。 |
 | | `ACL_MASK_OUTSIDE_WRITE_MASK` | `Error` | `set_only_mask \| clear_only_mask` 中存在未被 `write_mask` 允许的比特。 |
 | | `ACL_NOOP_ENTRY` | `Warning` | `write_mask`/`set_only_mask`/`clear_only_mask`/`cache_value` 全为 0。 |
 | **PCI / IVSHMEM** | `BDF_INVALID` / `BDF_COLLISION` | `Error` | PCI BDF 格式非 `BB:DD.F` 或同 VM 内虚拟 BDF 冲突。 |
+| | `PCI_PHYS_BDF_CONFLICT` | `Error` | 物理 PCI 地址重复。即使指定了不同的 `vbdf`，物理设备仍只能分配一次。修复后应对照板卡设备清单核实地址。 |
+| | `IVSHMEM_BDF_OUT_OF_RANGE` | `Error` | 虚拟 ECAM 必须容纳端点完整的 4 KiB 配置页。请选择该 VM 窗口内的空闲地址。 |
 | | `IVSHMEM_EMPTY_NAME` / `IVSHMEM_DUPLICATE_NAME` | `Error` | IVSHMEM 通道名为空或重复。 |
 | | `IVSHMEM_UNALIGNED_SIZE` / `IVSHMEM_UNALIGNED_PA` | `Error` | 通道大小为 0 或 `size`/`phys_addr` 未按 4 KiB 对齐。 |
 | | `IVSHMEM_FEW_PEERS` | `Warning` | 连接通道的 Peer 少于 2 个。 |

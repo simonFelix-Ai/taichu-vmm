@@ -416,6 +416,64 @@ fn build_vm_from_bp(
     }
 }
 
+/// Choose a physical address for a new VM without moving existing allocations.
+/// Prefer the requested PA, then a 2 MiB or page-aligned gap in a single bank.
+pub fn find_free_vm_ram(cfg: &HyperSystemConfig, preferred: u64, size: u64) -> Option<u64> {
+    if size == 0 || size % PAGE_SIZE_4K != 0 {
+        return None;
+    }
+    // The validator requires a region to fit in one declared bank, even
+    // when a second bank begins exactly where the first one ends.
+    let mut free: Vec<_> = cfg
+        .platform
+        .ram_regions
+        .iter()
+        .filter_map(|r| Some((r.host_pa, r.host_end()?)))
+        .collect();
+    free.sort_unstable();
+    for r in cfg
+        .hypervisor_reserved_ram
+        .iter()
+        .chain(cfg.vms.iter().flat_map(|vm| {
+            vm.memory.iter().chain(
+                vm.passthrough_devices
+                    .iter()
+                    .flat_map(|dev| &dev.mmio_regions),
+            )
+        }))
+    {
+        subtract_span(&mut free, r.host_pa, r.host_end()?);
+    }
+    for ch in &cfg.ivshmem_channels {
+        if ch.phys_addr != 0 {
+            subtract_span(&mut free, ch.phys_addr, ch.phys_addr.checked_add(ch.size)?);
+        }
+    }
+    // Some presets stage payloads outside their final guest RAM. This memory
+    // is still live while the loader copies the kernel, DTB and ramdisk.
+    for vm in &cfg.vms {
+        let images = &vm.os_images;
+        for (pa, len) in [
+            (images.kernel_load_pa, images.kernel_size),
+            (images.dtb_load_pa, images.dtb_size),
+            (images.ramdisk_load_pa, images.ramdisk_size),
+        ] {
+            if len != 0 {
+                subtract_span(&mut free, pa, pa.checked_add(len)?);
+            }
+        }
+    }
+    if preferred % PAGE_SIZE_4K == 0
+        && preferred
+            .checked_add(size)
+            .is_some_and(|end| free.iter().any(|&(lo, hi)| lo <= preferred && end <= hi))
+    {
+        return Some(preferred);
+    }
+    find_aligned_span(&free, size, 0x0020_0000)
+        .or_else(|| find_aligned_span(&free, size, PAGE_SIZE_4K))
+}
+
 /// Computes merged free RAM intervals `[start, end)` by subtracting `reserved` from `platform_ram`.
 pub(crate) fn compute_free_ram_spans(
     platform_ram: &[MemoryRegion],
@@ -497,4 +555,41 @@ fn alloc_ram_chunk(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_vm_uses_physical_gaps_without_relocating_channels() {
+        let mut cfg = crate::qemu_virt_preset();
+        let preferred = cfg.ivshmem_channels[0].phys_addr;
+        let size = 0x0200_0000;
+        // Both kernels and DTBs are staged below 0x5000_0000.
+        assert_eq!(find_free_vm_ram(&cfg, preferred, size), Some(0x4b20_0000));
+        assert_eq!(
+            find_free_vm_ram(&cfg, 0x4400_0000, 128 << 20),
+            Some(0x9020_0000)
+        );
+        cfg.vms[1].os_images.ramdisk_load_pa = 0x4b20_0000;
+        cfg.vms[1].os_images.ramdisk_size = 0x0008_0000;
+        assert_eq!(find_free_vm_ram(&cfg, 0x4b20_0000, size), Some(0x4b40_0000));
+        cfg.vms[1].os_images.ramdisk_load_pa = u64::MAX - 1;
+        assert_eq!(find_free_vm_ram(&cfg, preferred, size), None);
+        cfg.vms[1].os_images.ramdisk_size = 0;
+        cfg.ivshmem_channels[0].phys_addr = 0;
+        assert_eq!(find_free_vm_ram(&cfg, preferred, size), Some(preferred));
+        cfg.vms[0].memory[0].guest_ipa = preferred;
+        assert_eq!(find_free_vm_ram(&cfg, preferred, size), Some(preferred));
+
+        cfg.platform.ram_regions = vec![
+            MemoryRegion::ram("first", 0, PAGE_SIZE_4K),
+            MemoryRegion::ram("second", PAGE_SIZE_4K, PAGE_SIZE_4K),
+        ];
+        assert_eq!(find_free_vm_ram(&cfg, preferred, PAGE_SIZE_4K), Some(0));
+        assert_eq!(find_free_vm_ram(&cfg, 0, 2 * PAGE_SIZE_4K), None);
+        assert_eq!(find_free_vm_ram(&cfg, 0, 0), None);
+        assert_eq!(find_free_vm_ram(&cfg, 0, 1), None);
+    }
 }

@@ -98,8 +98,9 @@ echo "[run_qemu_dual.sh] Launching Dual-OS QEMU verification (timeout=${TIMEOUT_
 
 # The UART marker is printed before PSCI SYSTEM_OFF. Require a clean QEMU
 # exit as well, and bound the wait even if the emulator ignores SIGTERM.
+# Keep QEMU in the launcher's process group so cancelling a job stops it too.
 status=0
-timeout -k 2s "${TIMEOUT_SEC}s" qemu-system-aarch64 "${QEMU_ARGS[@]}" \
+timeout --foreground -k 2s "${TIMEOUT_SEC}s" qemu-system-aarch64 "${QEMU_ARGS[@]}" \
     </dev/null >"${LOG_FILE}" 2>&1 || status=$?
 
 echo "----------------- DUAL-OS QEMU UART OUTPUT -----------------"

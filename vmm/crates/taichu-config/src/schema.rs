@@ -106,6 +106,12 @@ impl HardwarePlatform {
             })
     }
 
+    /// Vpci decodes the packed BDF from offset bits 27:12. The whole
+    /// function page must be accessible, including on a truncated last bus.
+    pub fn ecam_contains_bdf(&self, packed: u16) -> bool {
+        (u64::from(packed) + 1) * PAGE_SIZE_4K <= self.virtual_ecam().1
+    }
+
     /// Guest base and length of the contiguous 32-bit IVSHMEM doorbell BARs.
     /// Keep the legacy guest address when the ECAM host has no suitable space.
     pub fn ivshmem_bar0_window(&self, mounts: usize) -> (u64, u64) {
@@ -451,6 +457,12 @@ impl VirtioDeviceConfig {
         self.mmio_base
             .unwrap_or_else(|| Self::default_mmio_base(index))
     }
+
+    /// Virtual SPI assigned to this device in its VM's VirtIO list.
+    pub fn effective_irq(&self, index: usize) -> u32 {
+        self.irq
+            .unwrap_or_else(|| 72u32.saturating_add(index.try_into().unwrap_or(u32::MAX)))
+    }
 }
 
 /// Guest OS boot images and command-line metadata.
@@ -495,6 +507,33 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
+    /// Identity-routed physical interrupts and the optional emulated UART
+    /// share the guest SPI space with the doorbells and VirtIO devices.
+    pub(crate) fn routed_irqs(&self, uart_irq: u32) -> impl Iterator<Item = u32> + '_ {
+        self.passthrough_devices
+            .iter()
+            .flat_map(|dev| &dev.irqs)
+            .chain(&self.extra_irqs)
+            .copied()
+            .chain(self.virtual_pl011.then_some(uart_irq))
+    }
+
+    /// Channel and peer indices for diagnostics, plus the VM-local doorbell IRQ.
+    pub(crate) fn doorbells<'a>(
+        &'a self,
+        channels: &'a [IvshmemChannelConfig],
+    ) -> impl Iterator<Item = (usize, usize, u32)> + 'a {
+        channels
+            .iter()
+            .enumerate()
+            .filter_map(|(index, ch)| {
+                let peer = ch.peers.iter().position(|p| p.vm_name == self.name)?;
+                Some((index, peer))
+            })
+            .enumerate()
+            .map(|(mount, (i, p))| (i, p, IvshmemChannelConfig::doorbell_irq(mount)))
+    }
+
     /// Name, guest base and effective size of each fixed virtual device.
     /// Keep the size intact so the caller can detect an overflowing end.
     #[inline]
@@ -602,6 +641,11 @@ impl IvshmemChannelConfig {
     /// Default doorbell address by mount index when the host has no BAR space.
     pub fn bar0_base(index: usize) -> u64 {
         0xb100_0000u64.saturating_add((index as u64).saturating_mul(Self::BAR0_SIZE))
+    }
+
+    /// Virtual doorbell SPI. Only channels attached to this VM count.
+    pub fn doorbell_irq(mount_index: usize) -> u32 {
+        90u32.saturating_add(mount_index.try_into().unwrap_or(u32::MAX))
     }
 
     pub(crate) fn has_peer(&self, vm_name: &str) -> bool {

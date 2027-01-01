@@ -90,6 +90,145 @@ pub(crate) fn test_mmio_acl_config() -> HyperSystemConfig {
 }
 
 #[test]
+fn device_register_initial_value_overrides_all_platform_defaults() {
+    let mut cfg = test_mmio_acl_config();
+    let mut rule = cfg.default_sys_reg_acl[0].clone();
+    let ipa = GuestPhysAddr::new(rule.reg_addr);
+    rule.cache_value = 0x1234;
+    cfg.default_sys_reg_acl.push(rule.clone());
+    rule.cache_value = 0x5678;
+    cfg.vms[0]
+        .passthrough_devices
+        .push(taichu_config::PassthroughDevice {
+            name: "clock".into(),
+            compatible: "fixed-clock".into(),
+            mmio_regions: Vec::new(),
+            irqs: Vec::new(),
+            sys_reg_acls: alloc::vec![rule],
+        });
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    for (vm, value) in cfg.vms.iter().zip([0x5678, 0x1234]) {
+        let mut vm = VmPartition::create_from_config(vm, &cfg, &mut alloc, 0).unwrap();
+        assert_eq!(vm.vdev_bus.dispatch_read(ipa, 4), Ok(value));
+    }
+}
+
+#[test]
+fn stage2_walk_covers_traps_without_installing_mappings() {
+    let mut cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 64).unwrap();
+    let boundary = 1u64 << 39;
+    cfg.vms[0]
+        .virtio_devices
+        .push(taichu_config::VirtioDeviceConfig {
+            name: "rng".into(),
+            kind: taichu_config::VirtioDeviceKind::Rng,
+            backend_path: String::new(),
+            mmio_base: Some(boundary - taichu_config::VirtioDeviceConfig::MMIO_SIZE),
+            irq: None,
+            mac_addr: None,
+        });
+    let low = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+    assert_eq!(low.stage2.levels(), TableLevels::Level3_39Bit);
+    cfg.vms[0].virtio_devices[0].mmio_base = Some(boundary);
+    let mut high = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+    assert_eq!(high.stage2.levels(), TableLevels::Level4_48Bit);
+    let ipa = GuestPhysAddr::new(boundary);
+    assert!(high.stage2.translate(ipa, &alloc).is_none());
+    assert_eq!(high.vdev_bus.dispatch_read(ipa, 4), Ok(0x7472_6976));
+    let other = VmPartition::create_from_config(&cfg.vms[1], &cfg, &mut alloc, 0).unwrap();
+    assert_eq!(other.stage2.levels(), TableLevels::Level3_39Bit);
+
+    // GIC traps are handled separately from the virtual device bus.
+    cfg.platform.gic.gicd_base = boundary;
+    let gic = VmPartition::create_from_config(&cfg.vms[1], &cfg, &mut alloc, 0).unwrap();
+    assert_eq!(gic.stage2.levels(), TableLevels::Level4_48Bit);
+    assert!(gic.try_vgic_read(VcpuId::BSP, ipa, 4).is_some());
+    cfg.platform.gic.gicd_base = 1u64 << 48;
+    let used = alloc.used_frames();
+    assert!(matches!(
+        VmPartition::create_from_config(&cfg.vms[1], &cfg, &mut alloc, 0),
+        Err(VmError::Mmu(MmuError::AddressOverflow))
+    ));
+    assert_eq!(alloc.used_frames(), used);
+}
+
+#[test]
+fn ivshmem_requires_a_reachable_ecam_page_per_peer() {
+    let mut cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 16).unwrap();
+    // The default ECAM ends immediately after bus 0x0f.
+    for bdf in ["10:00.0", "bad-bdf"] {
+        cfg.ivshmem_channels[0].peers[0].bdf = bdf.into();
+        assert!(matches!(
+            VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0),
+            Err(VmError::InvalidConfig(_))
+        ));
+        assert_eq!(alloc.used_frames(), 0);
+    }
+    cfg.ivshmem_channels[0].peers[0].bdf = "0f:1f.7".into();
+    let mut vm = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+    let last = GuestPhysAddr::new(0xb0ff_f000);
+    assert_eq!(vm.vdev_bus.dispatch_read(last, 4), Ok(0x1110_1af4));
+}
+
+#[test]
+fn uart_sync_only_changes_its_own_partition_spi() {
+    for (present, intid) in [(false, 33), (true, 0), (true, 35)] {
+        let mut cfg = test_qemu_config();
+        cfg.vms[0].virtual_pl011 = present;
+        cfg.platform.uart.irq = intid;
+        let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+        let mut vm = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+        let irq = IrqId(intid);
+        let bsp = VcpuId::BSP;
+        assert!(vm.vgic.inject_irq(bsp, irq, None));
+        assert_eq!(vm.sync_uart_irq(), None);
+        assert_eq!(vm.vgic.is_pending(bsp, irq), !present || intid == 0);
+        if !present {
+            continue;
+        }
+        vm.vgic.clear_pending(bsp, irq);
+        let base = cfg.platform.uart.base_addr;
+        vm.vdev_bus
+            .dispatch_write(GuestPhysAddr::new(base + 0x38), 4, 1 << 4)
+            .unwrap();
+        vm.vdev_bus.pl011_mut().unwrap().push_rx_bytes(b"A");
+        assert_eq!(vm.sync_uart_irq(), (intid != 0).then_some(bsp));
+        assert_eq!(vm.vgic.is_pending(bsp, irq), intid != 0);
+        assert_eq!(
+            vm.vdev_bus.dispatch_read(GuestPhysAddr::new(base), 4),
+            Ok(65)
+        );
+        assert_eq!(vm.sync_uart_irq(), None);
+        assert!(!vm.vgic.is_pending(bsp, irq));
+    }
+}
+
+#[test]
+fn virtual_interrupts_must_fit_the_compiled_vgic() {
+    let mut cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    let end = taichu_arch::vgicv3::MAX_VGIC_IRQS as u32;
+    cfg.platform.gic.max_spi_irq = end + 31;
+    cfg.platform.uart.irq = end;
+    assert!(matches!(
+        VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0),
+        Err(VmError::InvalidConfig(_))
+    ));
+    assert_eq!(alloc.used_frames(), 0);
+    cfg.platform.uart.irq = end - 1;
+    let vm = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+    assert_eq!(vm.vdev_bus.pl011().unwrap().irq(), IrqId(end - 1));
+    cfg.platform.uart.irq = 33;
+    cfg.platform.gic.max_spi_irq = 63;
+    assert!(matches!(
+        VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0),
+        Err(VmError::InvalidConfig(_))
+    ));
+}
+
+#[test]
 fn stage2_walk_matches_the_exclusive_end_of_this_vms_mappings() {
     use taichu_arch::mmu::SIZE_4K;
     use taichu_arch::sysreg::PhysicalAddressSize::{Bits40, Bits48};
@@ -182,6 +321,81 @@ fn create_partitions_from_qemu_preset_and_route_ivshmem() {
     assert_eq!(mgr.route_ivshmem_doorbells(), 1);
     assert!(mgr.partitions[1].vgic.is_pending(VcpuId::BSP, IrqId(90)));
     let _ = SchedDecision::Idle;
+}
+
+#[test]
+fn ivshmem_kicks_follow_spi_routing_and_skip_powered_off_cpus() {
+    use taichu_arch::gicv3::gicd;
+
+    let cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    let mut sched = PriorityScheduler::new(4);
+    let mut mgr =
+        PartitionManager::create_all_from_config(&cfg, &mut alloc, &mut sched, 0).unwrap();
+    let bell = GuestPhysAddr::new(0xb100_000c);
+    let irq = IrqId(90);
+    let target = VcpuId(1);
+    let vgic = &mut mgr.partitions[1].vgic;
+    vgic.emulate_gicd_write(gicd::IROUTER + irq.as_usize() * 8, 8, 1);
+    vgic.emulate_gicd_write(gicd::CTLR, 4, gicd::CTLR_ENABLE_GRP1_NS as u64);
+    vgic.emulate_gicd_write(gicd::ISENABLER + 8, 4, 1 << 26);
+    let mut kicks = Vec::new();
+    for state in [VcpuState::Running, VcpuState::Halted] {
+        mgr.partitions[1].vcpus[1].state = state;
+        mgr.partitions[0]
+            .vdev_bus
+            .dispatch_write(bell, 4, 1 << 16)
+            .unwrap();
+        assert_eq!(
+            mgr.route_ivshmem_doorbells_with_kick(|cpu| kicks.push(cpu)),
+            1
+        );
+        assert!(mgr.partitions[1].vgic.is_pending(target, irq));
+        mgr.partitions[1].vgic.clear_pending(target, irq);
+        assert_eq!(kicks, [3]);
+    }
+}
+
+#[test]
+fn masked_ivshmem_vectors_remain_pending_until_cleared_or_unmasked() {
+    let cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    let mut sched = PriorityScheduler::new(4);
+    let mut mgr =
+        PartitionManager::create_all_from_config(&cfg, &mut alloc, &mut sched, 0).unwrap();
+    let mask = GuestPhysAddr::new(0xb100_0000);
+    let status = GuestPhysAddr::new(0xb100_0004);
+    let bell = GuestPhysAddr::new(0xb100_000c);
+    mgr.partitions[1]
+        .vdev_bus
+        .dispatch_write(mask, 4, 3)
+        .unwrap();
+    for vector in [0, 1] {
+        mgr.partitions[0]
+            .vdev_bus
+            .dispatch_write(bell, 4, (1 << 16) | vector)
+            .unwrap();
+    }
+    assert_eq!(mgr.route_ivshmem_doorbells(), 0);
+    assert_eq!(mgr.partitions[1].vdev_bus.dispatch_read(status, 4), Ok(3));
+    mgr.partitions[1]
+        .vdev_bus
+        .dispatch_write(status, 4, 1)
+        .unwrap();
+    mgr.partitions[1]
+        .vdev_bus
+        .dispatch_write(mask, 4, 0)
+        .unwrap();
+    assert_eq!(mgr.route_ivshmem_doorbells(), 1);
+    assert!(mgr.partitions[1].vgic.is_pending(VcpuId::BSP, IrqId(90)));
+    assert_eq!(mgr.route_ivshmem_doorbells(), 0);
+    mgr.partitions[1].shutdown();
+    mgr.partitions[0]
+        .vdev_bus
+        .dispatch_write(bell, 4, (1 << 16) | 5)
+        .unwrap();
+    assert_eq!(mgr.route_ivshmem_doorbells(), 0);
+    assert_eq!(mgr.partitions[1].vdev_bus.dispatch_read(status, 4), Ok(2));
 }
 
 #[test]

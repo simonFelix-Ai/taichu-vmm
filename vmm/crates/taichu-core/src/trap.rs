@@ -75,18 +75,23 @@ pub fn handle_sync_trap(
     handle_sync_trap_with_sgi(vm, vcpu_idx, frame, sched, telemetry, |_| {})
 }
 
-/// Routes a synchronous trap and reports the pinned pCPUs of runnable remote
-/// SGI recipients. Collect wakeups here and send them after releasing the VM lock.
+/// Reports runnable remote recipients of SGIs and SPIs released by GICD writes.
+/// Collect wakeups here and send them after releasing the VM lock.
 pub fn handle_sync_trap_with_sgi(
     vm: &mut VmPartition,
     vcpu_idx: usize,
     frame: &mut TrapFrame,
     sched: &mut PriorityScheduler,
     telemetry: &TelemetryRing<DEFAULT_TELEMETRY_CAPACITY>,
-    mut on_remote_sgi: impl FnMut(u32),
+    mut on_remote_irq: impl FnMut(u32),
 ) -> TrapOutcome {
     let vcpu_id = VcpuId::new(vcpu_idx as u16);
     let esr = frame.esr();
+    let mut notify = |vcpu: &crate::vcpu::Vcpu| {
+        if vcpu.id != vcpu_id && vcpu.is_runnable() {
+            on_remote_irq(vcpu.pcpu_id);
+        }
+    };
 
     match esr.ec() {
         ExceptionClass::DataAbortLowerEl => {
@@ -116,7 +121,7 @@ pub fn handle_sync_trap_with_sgi(
             if dabt.is_write {
                 let raw_val = frame.read_gpr(dabt.srt);
                 let masked_val = mask_to_access_width(raw_val, size);
-                if vm.try_vgic_write(ipa, size, masked_val) {
+                if vm.try_vgic_write_with_targets(ipa, size, masked_val, notify) {
                     frame.advance_pc();
                     return TrapOutcome::AdvanceAndResume;
                 }
@@ -264,10 +269,8 @@ pub fn handle_sync_trap_with_sgi(
                 let sgi_val = frame.read_gpr(rt);
                 vm.vgic
                     .inject_sgi_with_targets(vcpu_id, Sgi1rValue::decode(sgi_val), |i| {
-                        if i != vcpu_idx {
-                            if let Some(v) = vm.vcpus.get(i).filter(|v| v.is_runnable()) {
-                                on_remote_sgi(v.pcpu_id);
-                            }
+                        if let Some(vcpu) = vm.vcpus.get(i) {
+                            notify(vcpu);
                         }
                     });
                 frame.advance_pc();

@@ -226,6 +226,7 @@ pub fn validate_config(cfg: &HyperSystemConfig) -> ValidationReport {
     validate_physical_and_guest_memory(cfg, &mut diags);
     validate_passthrough_mmio(cfg, &mut diags);
     validate_irqs(cfg, &mut diags);
+    validate_virtual_irqs(cfg, &mut diags);
     validate_ivshmem_and_bdfs(cfg, &vm_names, &mut diags);
 
     let valid = !diags.iter().any(|d| d.severity == Severity::Error);
@@ -1384,6 +1385,53 @@ fn validate_irqs(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+/// Physical ownership is global, but each guest has its own interrupt controller.
+/// Reserve the fixed routes before checking the configurable VirtIO lines.
+fn validate_virtual_irqs(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>) {
+    let max_irq = cfg.platform.gic.max_spi_irq.min(GIC_MAX_INTID);
+    let valid = GIC_SPI_BASE..=max_irq;
+    for (vm_idx, vm) in cfg.vms.iter().enumerate() {
+        let mut used = [0u64; 16];
+        for irq in vm.routed_irqs(cfg.platform.uart.irq) {
+            if valid.contains(&irq) {
+                irq_bitset_test_and_set(&mut used, irq);
+            }
+        }
+        let mut check = |irq: u32, name: &str, path: &dyn Fn() -> String| {
+            if !valid.contains(&irq) {
+                push_err(
+                    diags,
+                    "VIRTUAL_IRQ_OUT_OF_RANGE",
+                    path(),
+                    format!(
+                        "VM '{}' device '{name}' IRQ {irq} is outside the guest SPI range [{GIC_SPI_BASE}..={max_irq}]",
+                        vm.name
+                    ),
+                    "Use a supported SPI or reduce the number of doorbells mounted by this VM.",
+                );
+            } else if irq_bitset_test_and_set(&mut used, irq) {
+                push_err(
+                    diags,
+                    "VIRTUAL_IRQ_CONFLICT",
+                    path(),
+                    format!("VM '{}' device '{name}' conflicts with another guest IRQ {irq}", vm.name),
+                    "Assign distinct SPIs to virtual devices and identity-routed interrupts within this VM.",
+                );
+            }
+        };
+        for (channel, peer, irq) in vm.doorbells(&cfg.ivshmem_channels) {
+            check(irq, &cfg.ivshmem_channels[channel].name, &|| {
+                format!("ivshmem_channels[{channel}].peers[{peer}]")
+            });
+        }
+        for (index, dev) in vm.virtio_devices.iter().enumerate() {
+            check(dev.effective_irq(index), &dev.name, &|| {
+                format!("vms[{vm_idx}].virtio_devices[{index}].irq")
+            });
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn report_vm_irq_oob(
@@ -1722,6 +1770,18 @@ fn validate_ivshmem_and_bdfs<'a>(
 
             match parse_bdf(&peer.bdf) {
                 Some(bdf) => {
+                    if !cfg.platform.ecam_contains_bdf(bdf) {
+                        push_err(
+                            diags,
+                            "IVSHMEM_BDF_OUT_OF_RANGE",
+                            format!("ivshmem_channels[{ch_idx}].peers[{peer_idx}].bdf"),
+                            format!(
+                                "VM '{}' cannot access IVSHMEM '{}' BDF '{}' in its 0x{:x}-byte virtual ECAM",
+                                peer.vm_name, ch.name, peer.bdf, cfg.platform.virtual_ecam().1
+                            ),
+                            "Choose a free BDF whose entire 4 KiB function page fits in the guest ECAM.",
+                        );
+                    }
                     if let Some(prev) = vm_bdfs.find(vm_idx as u32, bdf) {
                         push_err(
                             diags,

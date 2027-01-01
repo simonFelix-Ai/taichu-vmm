@@ -4,6 +4,83 @@
 use super::*;
 
 #[test]
+fn partial_register_access_preserves_unaddressed_bytes_and_side_effects() {
+    let mut uart = Vpl011::new(Vpl011::DEFAULT_BASE, Vpl011::DEFAULT_IRQ);
+    uart.write(0x30, 1, 0).unwrap();
+    assert_eq!(uart.read(0x30, 2), Ok(0x0300)); // RXE, TXE remain set
+    uart.write(0x31, 1, 1).unwrap();
+    assert_eq!(uart.read(0x31, 1), Ok(1));
+    assert_eq!(uart.read(0x30, 4), Ok(0x0100));
+    uart.push_rx_bytes(b"ab");
+    assert_eq!(uart.read(1, 1), Ok(0)); // high byte must not pop RX
+    assert_eq!(uart.read(0, 1), Ok(b'a' as u64));
+    uart.write(1, 1, 0xff).unwrap();
+    assert!(uart.drain_tx().is_empty());
+}
+
+#[test]
+fn ivshmem_byte_lanes_and_masked_vector_are_independent() {
+    let mut device = IvshmemDevice::new(
+        "ipc",
+        VmId(1),
+        GuestPhysAddr::new(0xb100_0000),
+        0,
+        2,
+        IrqId(90),
+    );
+    device.write(0, 4, 0xff00_0000).unwrap();
+    device.write(0, 1, 1).unwrap();
+    assert_eq!(device.read(0, 4), Ok(0xff00_0001));
+    assert_eq!(device.read(3, 1), Ok(0xff));
+    assert!(device.receive_doorbell(8));
+    assert!(!device.receive_doorbell(31)); // another vector remains asserted
+    assert_eq!(device.read(6, 2), Ok(0x8000));
+    device.write(5, 1, 1).unwrap();
+    assert_eq!(device.read(4, 4), Ok(1 << 31));
+    device.write(7, 1, 0x80).unwrap();
+    assert_eq!(device.read(4, 4), Ok(0));
+    assert_eq!(device.write(14, 2, 1), Err(VdevError::InvalidSize(2)));
+    assert!(device.take_pending_doorbells().is_empty());
+}
+
+#[test]
+fn vpci_partial_command_writes_do_not_acknowledge_status() {
+    let mut ecam = Vpci::new(Vpci::DEFAULT_ECAM_BASE, Vpci::DEFAULT_ECAM_SIZE);
+    let mut dev = VpciFunction::ivshmem(0, 0xb100_0000, 0x9000_0000, 0x20_0000);
+    dev.status |= 0xf900;
+    ecam.add_function(dev);
+    ecam.write(4, 2, 7).unwrap();
+    assert_eq!(ecam.read(4, 4), Ok(0xf910_0007));
+    ecam.write(6, 1, 0xff).unwrap();
+    assert_eq!(ecam.read(6, 2), Ok(0xf910));
+    ecam.write(7, 1, 0x81).unwrap();
+    assert_eq!(ecam.read(4, 4), Ok(0x7810_0007));
+}
+
+#[test]
+fn disabling_a_queue_discards_only_its_stale_kicks() {
+    let mut trap = VirtioMmioTrap::new(
+        "net",
+        VmId(1),
+        GuestPhysAddr::new(0xa00_0000),
+        IrqId(72),
+        VirtioDeviceKind::Net,
+    );
+    for q in [0, 1] {
+        trap.write(0x030, 4, q).unwrap();
+        trap.write(0x038, 4, 8).unwrap();
+        trap.write(0x044, 4, 1).unwrap();
+        trap.write(0x050, 4, q).unwrap();
+    }
+    trap.write(0x044, 4, 0).unwrap(); // disable queue 1
+    trap.write(0x050, 4, 1).unwrap(); // queue 1 is no longer ready
+    trap.write(0x044, 4, 1).unwrap(); // previous notification must not be replayed
+    let kicks = trap.take_kicks();
+    assert_eq!(kicks.len(), 1);
+    assert_eq!(kicks[0].queue_index, 0);
+}
+
+#[test]
 fn vpl011_tx_rx_and_primecell_ids() {
     let mut bus = VdevBus::new();
     bus.register(VdevSlot::Pl011(Vpl011::new(
