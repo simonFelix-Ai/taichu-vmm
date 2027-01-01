@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 use crate::error::ConfigError;
 use crate::presets::preset_by_id;
 use crate::schema::{
-    HyperSystemConfig, IvshmemChannelConfig, IvshmemPeer, MemoryRegion, PassthroughDevice,
+    HyperSystemConfig, IvshmemChannelConfig, IvshmemPeer, MemAttr, MemoryRegion, PassthroughDevice,
     SchedPolicy, UartKind, VirtioDeviceConfig, VmConfig, VmOsImages, VmType, PAGE_SIZE_4K,
+    STAGE2_ADDRESS_LIMIT,
 };
 
 /// Metadata describing a built-in Taichu commercial industry scenario.
@@ -422,15 +423,7 @@ pub fn find_free_vm_ram(cfg: &HyperSystemConfig, preferred: u64, size: u64) -> O
     if size == 0 || size % PAGE_SIZE_4K != 0 {
         return None;
     }
-    // The validator requires a region to fit in one declared bank, even
-    // when a second bank begins exactly where the first one ends.
-    let mut free: Vec<_> = cfg
-        .platform
-        .ram_regions
-        .iter()
-        .filter_map(|r| Some((r.host_pa, r.host_end()?)))
-        .collect();
-    free.sort_unstable();
+    let mut free = declared_ram_spans(&cfg.platform.ram_regions);
     for r in cfg
         .hypervisor_reserved_ram
         .iter()
@@ -474,7 +467,27 @@ pub fn find_free_vm_ram(cfg: &HyperSystemConfig, preferred: u64, size: u64) -> O
         .or_else(|| find_aligned_span(&free, size, PAGE_SIZE_4K))
 }
 
-/// Computes merged free RAM intervals `[start, end)` by subtracting `reserved` from `platform_ram`.
+// The validator requires each region to fit in a single bank. Never merge
+// adjacent or overlapping banks. subtract_span cuts every affected span.
+fn declared_ram_spans(banks: &[MemoryRegion]) -> Vec<(u64, u64)> {
+    let mut spans: Vec<_> = banks
+        .iter()
+        .filter(|r| r.attr != MemAttr::Device && !r.read_only)
+        .filter_map(|r| Some((r.host_pa, r.host_end()?.min(STAGE2_ADDRESS_LIMIT))))
+        .filter(|(s, e)| e > s)
+        .collect();
+    // A board can describe a protected window inside a larger RAM bank.
+    for r in banks
+        .iter()
+        .filter(|r| r.attr == MemAttr::Device || r.read_only)
+    {
+        subtract_span(&mut spans, r.host_pa, r.host_pa.saturating_add(r.size));
+    }
+    spans.sort_unstable();
+    spans
+}
+
+/// Computes free RAM intervals `[start, end)` by subtracting `reserved` from each bank.
 pub(crate) fn compute_free_ram_spans(
     platform_ram: &[MemoryRegion],
     reserved: &[MemoryRegion],
@@ -482,31 +495,15 @@ pub(crate) fn compute_free_ram_spans(
     let mut free: Vec<(u64, u64)> = if platform_ram.is_empty() {
         vec![(0x4000_0000, 0x1_0000_0000)]
     } else {
-        platform_ram
-            .iter()
-            .filter_map(|r| Some((r.host_pa, r.host_end()?)))
-            .filter(|(s, e)| e > s)
-            .collect()
+        declared_ram_spans(platform_ram)
     };
-    free.sort_unstable();
-
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(free.len());
-    for (s, e) in free {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
 
     for res in reserved {
         if let Some(r_end) = res.host_end() {
-            subtract_span(&mut merged, res.host_pa, r_end);
+            subtract_span(&mut free, res.host_pa, r_end);
         }
     }
-    merged
+    free
 }
 
 pub(crate) fn subtract_span(spans: &mut Vec<(u64, u64)>, cut_start: u64, cut_end: u64) {
@@ -560,6 +557,56 @@ fn alloc_ram_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_windows_exclude_new_ram_and_realigned_shared_memory() {
+        let mut rom = MemoryRegion::ram("rom", 0x2000_0000, 0x0200_0000);
+        rom.read_only = true;
+        for mut window in [rom, MemoryRegion::mmio("io", 0x2000_0000, 0x0200_0000)] {
+            let mut cfg = crate::qemu_virt_preset();
+            cfg.platform.ram_regions.push(window.clone());
+            cfg.ivshmem_channels[0].phys_addr = window.host_pa + PAGE_SIZE_4K;
+            let report = crate::auto_fix_config(&mut cfg);
+            assert!(report.validation_after.valid, "{report:?}");
+            assert!(cfg.ivshmem_channels[0].phys_addr >= 0x4000_0000);
+            assert_eq!(crate::auto_fix_config(&mut cfg).fixed_count, 0);
+
+            // A broader writable bank must not hide a protected subrange.
+            window.host_pa = 0x4c00_0000;
+            cfg.platform.ram_regions[1] = window.clone();
+            assert_eq!(
+                find_free_vm_ram(&cfg, window.host_pa, window.size),
+                Some(0x4e00_0000)
+            );
+        }
+    }
+
+    #[test]
+    fn new_vm_requires_writable_ram_inside_the_stage2_output_range() {
+        let mut cfg = crate::qemu_virt_preset();
+        let limit = 1u64 << 48;
+        let size = 0x0800_0000;
+        let mut rom = MemoryRegion::ram("rom", 0x2000_0000, size);
+        rom.read_only = true;
+        cfg.platform.ram_regions = vec![
+            MemoryRegion::ram("high", limit - size + PAGE_SIZE_4K, size),
+            MemoryRegion::mmio("device", 0x1000_0000, size),
+            rom,
+        ];
+        for hint in [limit, limit - size + PAGE_SIZE_4K, 0x1000_0000, 0x2000_0000] {
+            assert_eq!(find_free_vm_ram(&cfg, hint, size), None);
+        }
+        cfg.platform.ram_regions[0].host_pa -= PAGE_SIZE_4K;
+        assert_eq!(
+            find_free_vm_ram(&cfg, 0x1000_0000, size),
+            Some(limit - size)
+        );
+        cfg.platform.ram_regions[0].size += PAGE_SIZE_4K;
+        assert_eq!(
+            find_free_vm_ram(&cfg, limit - size + PAGE_SIZE_4K, size),
+            Some(limit - size)
+        );
+    }
 
     #[test]
     fn new_vm_uses_physical_gaps_without_relocating_channels() {

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only OR LicenseRef-Hyper1-Commercial
-"""Check deferred timer PPIs and cross-VM IVSHMEM interrupts in the dual-OS kernel."""
+"""Check vGIC delivery, timer PPIs and cross-VM IVSHMEM in the dual-OS kernel."""
 
 import argparse
 import json
@@ -88,6 +88,7 @@ def main():
             ("timer_ppi.S", "Image", []),
             ("timer_ppi.S", "slot.bin", ["--defsym", "MANAGED_SLOT=1"]),
             ("ivshmem.S", "ivshmem.bin", []),
+            ("vgic.S", "vgic.bin", []),
         ):
             probe = Path(__file__).resolve().with_name(source)
             subprocess.run(["aarch64-linux-gnu-as", *flags, "-o", "probe.o", probe],
@@ -101,6 +102,8 @@ def main():
         Path(folder, "idle.bin").write_bytes(idle)
         check_interrupts(folder, "Image", "idle.bin", "TIMER: three deferred interrupts delivered")
         check_slot_unload(folder)
+        check_interrupts(folder, "vgic.bin", "idle.bin",
+                         "VGIC: SGI, timer, remote PPI, SPI handoff and CPU hotplug passed")
         check_interrupts(folder, "ivshmem.bin", "ivshmem.bin",
                          "IVSHMEM: MMIO and HVC delivered across VMs")
 

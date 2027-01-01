@@ -831,6 +831,16 @@ impl Vpci {
                 self.functions.insert(idx, func);
             }
         }
+        // Guest enumeration probes function zero first. Advertise siblings
+        // regardless of insertion order, including after replacing a function.
+        let slot = bdf & !7;
+        let first = self.bdfs.partition_point(|&b| b < slot);
+        let end = self.bdfs.partition_point(|&b| b <= (slot | 7));
+        if end - first > 1 {
+            for dev in &mut self.functions[first..end] {
+                dev.header_type |= 0x80;
+            }
+        }
     }
 
     #[inline(always)]
@@ -1158,6 +1168,7 @@ impl VirtioMmioTrap {
     pub const VIRTIO_MMIO_VENDOR: u32 = 0x554D_4551; // "QEMU"
     pub const MAX_QUEUES: usize = 4;
     pub const MAX_PENDING_KICKS: usize = 256;
+    const QUEUE_NUM_MAX: u32 = 256;
 
     pub fn device_id_for_kind(kind: VirtioDeviceKind) -> u32 {
         match kind {
@@ -1201,6 +1212,33 @@ impl VirtioMmioTrap {
     /// Drains queued split-queue notifications ready for Dom0 `taichu-dm`.
     pub fn take_kicks(&mut self) -> Vec<VirtioQueueKick> {
         self.pending_kicks.drain(..).collect()
+    }
+
+    fn notify_queue(&mut self, index: u32) {
+        if self.queue_ready.get(index as usize) != Some(&1) {
+            return;
+        }
+        if self.pending_kicks.len() == Self::MAX_PENDING_KICKS {
+            // A kick signals available work on a ring. Under pressure keep
+            // the first notification for each ring, in arrival order.
+            let mut seen = 0u32;
+            self.pending_kicks.retain(|kick| {
+                let bit = 1 << kick.queue_index;
+                let first = seen & bit == 0;
+                seen |= bit;
+                first
+            });
+            if seen & (1 << index) != 0 {
+                return;
+            }
+        }
+        self.pending_kicks.push_back(VirtioQueueKick {
+            vm_id: self.vm_id,
+            device_name: self.name.clone(),
+            mmio_base: self.base,
+            queue_index: index,
+            irq: self.irq,
+        });
     }
 
     /// Returns the configured descriptor/avail/used GPAs for queue `q` if ready.
@@ -1263,7 +1301,7 @@ impl MmioDevice for VirtioMmioTrap {
             }
             0x034 => {
                 if (self.queue_sel as usize) < Self::MAX_QUEUES {
-                    256 // QueueNumMax
+                    Self::QUEUE_NUM_MAX
                 } else {
                     0
                 }
@@ -1290,33 +1328,26 @@ impl MmioDevice for VirtioMmioTrap {
         }
         let v = val as u32;
         let q = self.queue_sel as usize;
+        // Keep the ring layout stable until the driver clears QueueReady.
+        let configurable = self.queue_ready.get(q) == Some(&0);
         match offset {
             0x014 => self.device_features_sel = v,
             0x020 => write_u64_half(&mut self.driver_features, self.driver_features_sel == 1, v),
             0x024 => self.driver_features_sel = v,
             0x030 => self.queue_sel = v,
-            0x038 if q < Self::MAX_QUEUES => self.queue_num[q] = v,
+            0x038 if configurable => self.queue_num[q] = v,
             0x044 if q < Self::MAX_QUEUES => {
-                self.queue_ready[q] = v & 1;
-                if self.queue_ready[q] == 0 {
+                if v & 1 == 0 {
+                    self.queue_ready[q] = 0;
                     self.pending_kicks
                         .retain(|kick| kick.queue_index as usize != q);
-                }
-            }
-            0x050 => {
-                if (v as usize) < Self::MAX_QUEUES
-                    && self.queue_ready[v as usize] != 0
-                    && self.pending_kicks.len() < Self::MAX_PENDING_KICKS
+                } else if self.queue_num[q].is_power_of_two()
+                    && self.queue_num[q] <= Self::QUEUE_NUM_MAX
                 {
-                    self.pending_kicks.push_back(VirtioQueueKick {
-                        vm_id: self.vm_id,
-                        device_name: self.name.clone(),
-                        mmio_base: self.base,
-                        queue_index: v,
-                        irq: self.irq,
-                    });
+                    self.queue_ready[q] = 1;
                 }
             }
+            0x050 => self.notify_queue(v),
             0x064 => self.interrupt_status &= !v,
             0x070 if v == 0 => {
                 // A reinitialized driver must not inherit the previous queues or their work.
@@ -1334,13 +1365,13 @@ impl MmioDevice for VirtioMmioTrap {
                 self.interrupt_status = 0;
             }
             0x070 => self.status = v,
-            0x080 | 0x084 if q < Self::MAX_QUEUES => {
+            0x080 | 0x084 if configurable => {
                 write_u64_half(&mut self.queue_desc[q], offset == 0x084, v);
             }
-            0x090 | 0x094 if q < Self::MAX_QUEUES => {
+            0x090 | 0x094 if configurable => {
                 write_u64_half(&mut self.queue_driver[q], offset == 0x094, v);
             }
-            0x0A0 | 0x0A4 if q < Self::MAX_QUEUES => {
+            0x0A0 | 0x0A4 if configurable => {
                 write_u64_half(&mut self.queue_device[q], offset == 0x0A4, v);
             }
             _ => {}

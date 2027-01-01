@@ -5,7 +5,7 @@
 //! trusted build features, never from a board name or SMMU node in the guest config.
 //! The general-purpose validator and exporters can still describe other hardware.
 
-use crate::{HyperSystemConfig, MemAttr, VmConfig, PAGE_SIZE_4K};
+use crate::{parse_bdf, HyperSystemConfig, MemAttr, VmConfig, PAGE_SIZE_4K};
 
 // Shared by the boot presets, EL2 admission and runtime slot replacement.
 pub const EL2_RAM_START: u64 = 0x4000_0000;
@@ -69,6 +69,50 @@ fn payload(vm: &VmConfig, pa: u64, ipa: u64, size: u64) -> bool {
     ) && private_payload(vm, pa, ipa, size)
 }
 
+// Fixed accesses in taichu-kernel/src/guest.rs. The embedded verification
+// guest has no device tree from which to discover alternative addresses.
+fn check_smoke_guest(cfg: &HyperSystemConfig, vm: &VmConfig) -> Result<(), &'static str> {
+    if vm.vcpu_affinity.first() != Some(&0) {
+        return Err("embedded guest BSP must run on CPU 0");
+    }
+    // EL2 installs the embedded guest in one translated page. The external
+    // kernel_load_pa and kernel_size fields are unused on this path.
+    let entry = vm.os_images.kernel_entry_ipa;
+    if entry % PAGE_SIZE_4K != 0
+        || !vm.memory.iter().any(|region| {
+            region.attr == MemAttr::NormalWriteBack
+                && !region.read_only
+                && region
+                    .guest_end()
+                    .is_some_and(|end| within(entry, PAGE_SIZE_4K, region.guest_ipa, end))
+        })
+    {
+        return Err("embedded guest entry requires a page of private writable executable RAM");
+    }
+    if !vm.virtual_pl011 || cfg.platform.uart.base_addr != 0x0900_0000 {
+        return Err("embedded guest requires a virtual PL011 at 0x09000000");
+    }
+    let mounts = || vm.doorbells(&cfg.ivshmem_channels);
+    // IVSHMEM_NOTIFY uses mount 0 and target peer 1. The PCI ID probe
+    // independently reads the first dword at the absolute ECAM address.
+    if !mounts()
+        .next()
+        .is_some_and(|(i, peer, _)| peer == 0 && cfg.ivshmem_channels[i].peers.len() >= 2)
+    {
+        return Err("embedded guest needs peer 1 on its first IVSHMEM channel");
+    }
+    let (ecam, _) = cfg.platform.virtual_ecam();
+    if !mounts().any(|(i, peer, _)| {
+        parse_bdf(&cfg.ivshmem_channels[i].peers[peer].bdf).is_some_and(|bdf| {
+            cfg.platform.ecam_contains_bdf(bdf)
+                && ecam.checked_add(u64::from(bdf) * PAGE_SIZE_4K) == Some(0xb001_0000)
+        })
+    }) {
+        return Err("embedded guest requires an IVSHMEM PCI function at 0xb0010000");
+    }
+    Ok(())
+}
+
 fn can1_pio(vm: &VmConfig) -> bool {
     let [dev] = vm.passthrough_devices.as_slice() else {
         return false;
@@ -121,9 +165,38 @@ impl KernelProfile {
         if linux.id != 0 || rtos.id != 1 {
             return Err("unexpected boot partition order");
         }
-        if !matches!(self, Self::QemuSmoke | Self::Rk3588Smoke) {
-            if linux.vcpu_affinity != [0, 1] || rtos.vcpu_affinity != [2] {
-                return Err("dual OS requires dedicated Linux and RTOS CPUs");
+        let is_ram = |start, size, read_only: bool| {
+            cfg.platform.ram_regions.iter().any(|bank| {
+                bank.host_end()
+                    .is_some_and(|end| within(start, size, bank.host_pa, end))
+            }) && !cfg.platform.ram_regions.iter().any(|bank| {
+                (bank.attr == MemAttr::Device || (!read_only && bank.read_only))
+                    && bank.host_pa < start + size
+                    && start < bank.host_pa.saturating_add(bank.size)
+            })
+        };
+        if matches!(self, Self::QemuSmoke | Self::Rk3588Smoke) {
+            check_smoke_guest(cfg, linux)?;
+        } else {
+            if cfg.platform.cpu_count < 4
+                || linux.vcpu_affinity != [0, 1]
+                || rtos.vcpu_affinity != [2]
+            {
+                return Err("dual OS requires CPUs 0 and 1 for Linux and 2 and 3 for RTOS slots");
+            }
+            // lifecycle::prepare clears an entire slot, including the one
+            // on CPU 3 that has no initial VM in the boot configuration.
+            for start in [RTOS_SLOT_BASE, RTOS_SLOT_BASE + RTOS_SLOT_SIZE] {
+                if !is_ram(start, RTOS_SLOT_SIZE, false)
+                    || cfg.hypervisor_reserved_ram.iter().any(|r| {
+                        r.host_pa < start + RTOS_SLOT_SIZE
+                            && r.host_pa.saturating_add(r.size) > start
+                    })
+                {
+                    return Err(
+                        "dual OS requires two complete writable RTOS slots outside EL2 RAM",
+                    );
+                }
             }
             let l = &linux.os_images;
             let r = &rtos.os_images;
@@ -161,15 +234,6 @@ impl KernelProfile {
                 }
             }
         }
-        let is_ram = |start, size| {
-            cfg.platform.ram_regions.iter().any(|bank| {
-                bank.attr != MemAttr::Device
-                    && bank
-                        .host_end()
-                        .is_some_and(|end| within(start, size, bank.host_pa, end))
-            })
-        };
-
         for vm in &cfg.vms {
             if !vm.pci_devices.is_empty() || !vm.extra_irqs.is_empty() {
                 return Err("unassigned physical PCI device or interrupt");
@@ -191,7 +255,7 @@ impl KernelProfile {
                     && vm.id == 0
                     && within(pa, size, MODEL_RAM_BASE, MODEL_RAM_BASE + MODEL_RAM_SIZE);
                 if region.attr == MemAttr::Device
-                    || !is_ram(pa, size)
+                    || !is_ram(pa, size, region.read_only)
                     || !(within(pa, size, low, low + len) || model_ram)
                 {
                     return Err("guest memory outside its private RAM window");
@@ -206,7 +270,7 @@ impl KernelProfile {
                 channel.size,
                 shared,
                 shared + SHARED_SIZE,
-            ) || !is_ram(channel.phys_addr, channel.size)
+            ) || !is_ram(channel.phys_addr, channel.size, false)
             {
                 return Err("IVSHMEM outside the shared RAM window");
             }

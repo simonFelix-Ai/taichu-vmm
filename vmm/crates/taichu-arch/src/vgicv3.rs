@@ -11,6 +11,10 @@
 //! - List Register allocation (`ICH_LR<n>_EL2`), maintenance IRQ refill (`ICH_EISR_EL2`),
 //!   and virtual `GICD` / `GICR` MMIO emulation.
 
+mod resident;
+
+use resident::LrChange;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
@@ -40,6 +44,8 @@ pub trait GicV3HwLrs {
     fn read_lr(&self, idx: usize) -> ListRegister;
     /// Writes `ICH_LR<idx>_EL2`.
     fn write_lr(&mut self, idx: usize, lr: ListRegister);
+    /// Release an acknowledged physical IRQ when EL2 takes over its deactivation.
+    fn deactivate(&mut self, _irq: IrqId) {}
 }
 
 /// Production [`GicV3HwLrs`] backed by real AArch64 `ICH_*_EL2` system registers.
@@ -87,6 +93,11 @@ impl GicV3HwLrs for HardwareGicV3Lrs {
         ListRegister::decode(crate::gicv3::read_ich_lr(idx))
     }
 
+    fn deactivate(&mut self, irq: IrqId) {
+        // SAFETY: The caller owns this physical acknowledgement and has retired its LR.
+        unsafe { crate::gicv3::write_icc_dir_el1(irq) };
+    }
+
     #[inline]
     fn write_lr(&mut self, idx: usize, lr: ListRegister) {
         // SAFETY: `idx` is bounded by `num_lrs()` and called at EL2.
@@ -115,8 +126,24 @@ pub struct VgicVcpuState {
     pub ich_hcr: u64,
     /// Saved `ICH_VMCR_EL2` across vCPU context switches.
     pub ich_vmcr: u64,
-    /// Saved List Registers across vCPU context switches.
+    /// LRs installed on the owner, refreshed on exit before MMIO emulation.
     pub saved_lrs: [ListRegister; 16],
+    /// Slots currently owned by the vGIC.
+    pub live_lrs: u16,
+    /// A distributor/redistributor write requires re-evaluation on the owner.
+    pub dirty_lrs: u16,
+    /// Subset of dirty slots whose pending occurrence has been cleared.
+    pub cancel_lrs: u16,
+    /// Slots whose active occurrence was cleared by the guest distributor.
+    pub deactivate_lrs: u16,
+    /// Physical IRQs awaiting software EOI maintenance after a hardware LR was re-pended.
+    pub deferred_dir: [Option<IrqId>; 16],
+    /// Physical acknowledgements held by this CPU while waiting for an LR.
+    pub queued_hw: [u32; WORDS_ALL],
+    /// Canceled physical acknowledgements to release on this CPU.
+    pub release_hw: [u32; WORDS_ALL],
+    /// Nonempty words in `release_hw`.
+    pub release_words: u32,
 }
 
 impl Default for VgicVcpuState {
@@ -139,6 +166,14 @@ impl VgicVcpuState {
             ich_hcr: ich_hcr_el2::EN,
             ich_vmcr: 0,
             saved_lrs: [ListRegister::EMPTY; 16],
+            live_lrs: 0,
+            dirty_lrs: 0,
+            cancel_lrs: 0,
+            deactivate_lrs: 0,
+            deferred_dir: [None; 16],
+            queued_hw: [0; WORDS_ALL],
+            release_hw: [0; WORDS_ALL],
+            release_words: 0,
         }
     }
 }
@@ -148,11 +183,13 @@ impl VgicVcpuState {
 pub struct VirtualGicV3 {
     /// Guest `GICD_CTLR` enable bits (hot cache line).
     gicd_ctlr: u32,
-    /// Bitmask summary where bit `w` (`1..WORDS_ALL`) is `1` iff `(spi_pending[w] & spi_enabled[w]) != 0`.
+    /// Bitmask of words with a pending, enabled SPI available for a new LR.
     spi_pending_summary: u32,
     /// Per-vCPU private-IRQ ready summary for vCPU `0..64`: bit `i` is `1` iff
-    /// `(vcpus[i].pending & vcpus[i].enabled) != 0`. Enables L1-hot idle `sync_to_lrs`.
+    /// an enabled, non-active private IRQ is pending. Enables L1-hot idle `sync_to_lrs`.
     priv_ready_mask: u64,
+    /// vCPUs with pending withdrawals. Idle entry skips the heap LR shadows.
+    refresh_mask: u64,
     /// Total number of virtual INTIDs (`<= MAX_VGIC_IRQS`, multiple of 32).
     num_irqs: usize,
     /// Per-vCPU private interrupt state.
@@ -161,6 +198,17 @@ pub struct VirtualGicV3 {
     spi_enabled: [u32; WORDS_ALL],
     /// Shared SPI pending bitmap.
     spi_pending: [u32; WORDS_ALL],
+    /// ISPENDR latches survive a peripheral's level deassertion. Distinguish
+    /// a queued occurrence from one already assigned to a hardware slot.
+    latched_spis: [u32; WORDS_ALL],
+    listed_latches: [u32; WORDS_ALL],
+    /// An SPI occupies at most one LR across all vCPUs, even while rerouting.
+    listed_spis: [u32; WORDS_ALL],
+    /// Shared interrupts with a physical mapping. Keeps software-only
+    /// level deassertions off the per-vCPU slow path.
+    mapped_spis: [u32; WORDS_ALL],
+    /// Owners to wake after LR withdrawal or a level deassertion.
+    deferred_kicks: u64,
     /// Shared SPI active bitmap.
     spi_active: [u32; WORDS_ALL],
     /// Shared SPI Group 1 bitmap.
@@ -187,10 +235,16 @@ impl VirtualGicV3 {
             gicd_ctlr: gicd::CTLR_ARE_NS,
             spi_pending_summary: 0,
             priv_ready_mask: 0,
+            refresh_mask: 0,
             num_irqs: aligned_irqs,
             vcpus: vec![VgicVcpuState::new(); num_vcpus.max(1)],
             spi_enabled: [0; WORDS_ALL],
             spi_pending: [0; WORDS_ALL],
+            latched_spis: [0; WORDS_ALL],
+            listed_latches: [0; WORDS_ALL],
+            listed_spis: [0; WORDS_ALL],
+            mapped_spis: [0; WORDS_ALL],
+            deferred_kicks: 0,
             spi_active: [0; WORDS_ALL],
             spi_group1: [u32::MAX; WORDS_ALL],
             spi_edge: [0; WORDS_ALL],
@@ -202,9 +256,17 @@ impl VirtualGicV3 {
     }
 
     #[inline(always)]
+    fn ready_spis(&self, word: usize) -> u32 {
+        self.spi_pending[word]
+            & self.spi_enabled[word]
+            & !self.listed_spis[word]
+            & !self.spi_active[word]
+    }
+
+    #[inline(always)]
     fn update_spi_summary(&mut self, word: usize) {
         debug_assert!(word < WORDS_ALL);
-        let has = ((self.spi_pending[word] & self.spi_enabled[word]) != 0) as u32;
+        let has = (self.ready_spis(word) != 0) as u32;
         let bit = 1u32 << word;
         self.spi_pending_summary = (self.spi_pending_summary & !bit) | (has << word);
     }
@@ -213,7 +275,7 @@ impl VirtualGicV3 {
     fn update_priv_summary(&mut self, vcpu_idx: usize) {
         if vcpu_idx < 64 {
             let s = &self.vcpus[vcpu_idx];
-            let has = ((s.pending & s.enabled) != 0) as u64;
+            let has = (s.ready_private() != 0) as u64;
             let bit = 1u64 << vcpu_idx;
             self.priv_ready_mask = (self.priv_ready_mask & !bit) | (has << vcpu_idx);
         }
@@ -253,6 +315,7 @@ impl VirtualGicV3 {
             false
         } else if id < self.num_irqs {
             self.spi_hw_irq[id] = Some(hw_irq);
+            self.mapped_spis[id / 32] |= 1 << (id % 32);
             true
         } else {
             false
@@ -276,19 +339,46 @@ impl VirtualGicV3 {
             if let Some(hw) = hw_irq {
                 state.hw_irq[id] = Some(hw);
             }
-            if vcpu_idx < 64 && (state.enabled & bit) != 0 {
+            let hardware = state.hw_irq[id].is_some();
+            if hardware {
+                state.queued_hw[0] |= bit;
+            }
+            if vcpu_idx < 64 && (state.ready_private() & bit) != 0 {
                 self.priv_ready_mask |= 1u64 << vcpu_idx;
+            }
+            // A physical arrival before the guest acknowledges an existing
+            // software pending PPI must back that same LR, not queue a second
+            // delivery. An active LR still retains its next occurrence.
+            if hardware && state.live_lrs != 0 && state.invalidate_lrs(0, bit, LrChange::Refresh) {
+                self.schedule_refresh(vcpu_idx);
             }
             true
         } else {
             let word = id >> 5;
             let bit = 1u32 << (id & 31);
             self.spi_pending[word] |= bit;
-            if (self.spi_enabled[word] & bit) != 0 {
+            if self.ready_spis(word) & bit != 0 {
                 self.spi_pending_summary |= 1u32 << word;
             }
             if let Some(hw) = hw_irq {
                 self.spi_hw_irq[id] = Some(hw);
+                self.mapped_spis[word] |= bit;
+            }
+            if self.spi_hw_irq[id].is_some() {
+                if let Some(state) = self.vcpus.get_mut(vcpu.as_usize()) {
+                    state.queued_hw[word] |= bit;
+                }
+                if self.listed_spis[word] & bit != 0 {
+                    let mut kicks = 0;
+                    self.invalidate_spis(word, bit, LrChange::Refresh, |cpu| {
+                        if cpu < 64 && cpu != vcpu.as_usize() {
+                            kicks |= 1u64 << cpu;
+                        }
+                    });
+                    self.deferred_kicks |= kicks;
+                } else if self.spi_target[id] != vcpu && self.spi_delivery_enabled(virq) {
+                    self.request_kick(self.spi_target[id].as_usize());
+                }
             }
             true
         }
@@ -315,8 +405,10 @@ impl VirtualGicV3 {
         let num_vcpus = self.vcpus.len();
         let mut deliver = |target_id: usize| {
             let s = &mut self.vcpus[target_id];
-            s.pending |= bit;
-            if target_id < 64 && (s.enabled & bit) != 0 {
+            if target_id != sender.as_usize() || s.listed_pending(0) & bit == 0 {
+                s.pending |= bit;
+            }
+            if target_id < 64 && (s.ready_private() & bit) != 0 {
                 self.priv_ready_mask |= 1u64 << target_id;
             }
             on_target(target_id);
@@ -343,7 +435,26 @@ impl VirtualGicV3 {
         }
     }
 
-    /// Clears a pending interrupt bit (e.g., level-sensitive deassertion).
+    /// Lower a device's SPI line without clearing a guest ISPENDR latch.
+    pub fn deassert_spi(&mut self, irq: IrqId) {
+        let id = irq.as_usize();
+        if !(NUM_PRIVATE_IRQS..self.num_irqs).contains(&id) {
+            return;
+        }
+        let word = id / 32;
+        let bit = 1 << (id % 32);
+        if self.latched_spis[word] & bit != 0 {
+            return;
+        }
+        if self.listed_latches[word] & bit != 0 {
+            // The queued level goes away, but retain the latched LR.
+            self.set_pending_state(VcpuId::BSP, irq, false);
+        } else {
+            self.clear_pending(VcpuId::BSP, irq);
+        }
+    }
+
+    /// Clears a pending interrupt bit, including an explicit software latch.
     #[inline]
     pub fn clear_pending(&mut self, vcpu: VcpuId, virq: IrqId) {
         let id = virq.as_usize();
@@ -351,16 +462,30 @@ impl VirtualGicV3 {
             let vcpu_idx = vcpu.as_usize();
             if let Some(state) = self.vcpus.get_mut(vcpu_idx) {
                 state.pending &= !(1 << id);
+                if state.invalidate_lrs(0, 1 << id, LrChange::Cancel) {
+                    self.schedule_refresh(vcpu_idx);
+                    self.request_kick(vcpu_idx);
+                }
                 self.update_priv_summary(vcpu_idx);
             }
         } else if id < self.num_irqs {
             let word = id >> 5;
-            self.spi_pending[word] &= !(1u32 << (id & 31));
+            let bit = 1u32 << (id & 31);
+            self.spi_pending[word] &= !bit;
+            self.latched_spis[word] &= !bit;
+            let mut kicks = 0;
+            self.invalidate_spis(word, bit, LrChange::Cancel, |cpu| {
+                if cpu < 64 {
+                    kicks |= 1u64 << cpu;
+                }
+            });
+            self.deferred_kicks |= kicks;
             self.update_spi_summary(word);
         }
     }
 
-    /// Returns `true` if `virq` is currently pending for `vcpu`.
+    /// Returns whether an occurrence is queued in software. Guest MMIO reads
+    /// also include pending occurrences already projected into an LR.
     pub fn is_pending(&self, vcpu: VcpuId, virq: IrqId) -> bool {
         self.test_irq_bit(vcpu, virq, |s| s.pending, &self.spi_pending)
     }
@@ -389,6 +514,9 @@ impl VirtualGicV3 {
         }
         let state = self.vcpus.get(vcpu.as_usize())?;
         let id = irq.as_usize();
+        if state.active & (1 << id) != 0 {
+            return None;
+        }
         Some(ListRegister {
             vintid: irq,
             pintid: Some(irq),
@@ -428,7 +556,25 @@ impl VirtualGicV3 {
         let valid_mask = (1u64 << num_lrs) - 1;
         let eisr = hw.read_eisr() & valid_mask;
         let elrsr = hw.read_elrsr() & valid_mask;
-        let mut inspect = (eisr | ((!elrsr) & valid_mask)) as u16;
+        let cpu = vcpu.as_usize();
+        let Some(state) = self.vcpus.get(cpu) else {
+            return;
+        };
+        // Hardware-backed LRs do not signal EOI maintenance. A previously
+        // occupied slot becoming empty is also a completed interrupt.
+        let mut retired = state.live_lrs & (elrsr | eisr) as u16;
+        let mut inspect = (eisr | ((!elrsr) & valid_mask)) as u16 & !retired;
+        while retired != 0 {
+            let slot = retired.trailing_zeros() as usize;
+            retired &= retired - 1;
+            if let Some(physical) = self.vcpus[cpu].deferred_dir[slot].take() {
+                hw.deactivate(physical);
+            }
+            self.unlink_lr(cpu, slot);
+            if eisr & (1 << slot) != 0 {
+                hw.write_lr(slot, ListRegister::EMPTY);
+            }
+        }
 
         while inspect != 0 {
             let i = inspect.trailing_zeros() as usize;
@@ -447,8 +593,34 @@ impl VirtualGicV3 {
                 continue;
             }
             if id < self.num_irqs {
+                let was_active = matches!(
+                    self.vcpus[cpu].saved_lrs[i].state,
+                    LrState::Active | LrState::PendingAndActive
+                );
+                if self.vcpus[cpu].live_lrs & (1 << i) != 0 {
+                    let state = &mut self.vcpus[cpu];
+                    state.saved_lrs[i].state = lr.state;
+                    // Remote SGIs and doorbells can arrive before the owner
+                    // has observed an acknowledge. Coalesce only while the
+                    // original occurrence is still pending on this CPU.
+                    if lr.state == LrState::Pending
+                        && state.cancel_lrs & (1 << i) == 0
+                        && state.queued_hw[id / 32] & (1 << (id % 32)) == 0
+                        && (id < NUM_PRIVATE_IRQS || self.spi_hw_irq[id].is_none())
+                        && self.is_pending(vcpu, lr.vintid)
+                    {
+                        if id >= NUM_PRIVATE_IRQS {
+                            self.list_spi_latch(id);
+                        }
+                        self.set_pending_state(vcpu, lr.vintid, false);
+                    }
+                }
                 let is_active = matches!(lr.state, LrState::Active | LrState::PendingAndActive);
-                self.set_active(vcpu, lr.vintid, is_active);
+                // Pending alone cannot clear an ISACTIVER write while a
+                // remote CPU is waiting for us to withdraw the pending LR.
+                if (is_active || was_active) && self.vcpus[cpu].deactivate_lrs & (1 << i) == 0 {
+                    self.set_active(vcpu, lr.vintid, is_active);
+                }
             }
         }
     }
@@ -464,6 +636,14 @@ impl VirtualGicV3 {
             return;
         }
 
+        let refresh = if vcpu_idx < 64 {
+            self.refresh_mask & (1 << vcpu_idx) != 0
+        } else {
+            self.vcpus[vcpu_idx].dirty_lrs != 0 || self.vcpus[vcpu_idx].release_words != 0
+        };
+        if refresh {
+            self.refresh_lrs(vcpu, hw);
+        }
         let spi_summary = if self.distributor_enabled() {
             self.spi_pending_summary
         } else {
@@ -474,7 +654,7 @@ impl VirtualGicV3 {
         let has_priv = if vcpu_idx < 64 {
             (self.priv_ready_mask & (1u64 << vcpu_idx)) != 0
         } else {
-            (self.vcpus[vcpu_idx].pending & self.vcpus[vcpu_idx].enabled) != 0
+            self.vcpus[vcpu_idx].ready_private() != 0
         };
         if !has_priv && spi_summary == 0 {
             ensure_hcr(hw, ich_hcr_el2::EN);
@@ -482,7 +662,7 @@ impl VirtualGicV3 {
         }
 
         let priv_ready = if has_priv {
-            self.vcpus[vcpu_idx].pending & self.vcpus[vcpu_idx].enabled
+            self.vcpus[vcpu_idx].ready_private()
         } else {
             0
         };
@@ -491,7 +671,7 @@ impl VirtualGicV3 {
         // can have resident LRs of their own while that SPI awaits its target.
         let single_spi = if !has_priv && spi_summary.is_power_of_two() {
             let word = spi_summary.trailing_zeros() as usize;
-            let mask = self.spi_pending[word] & self.spi_enabled[word];
+            let mask = self.ready_spis(word);
             if mask.is_power_of_two() {
                 let id = (word << 5) + mask.trailing_zeros() as usize;
                 if self.spi_target[id] != vcpu {
@@ -519,8 +699,9 @@ impl VirtualGicV3 {
                 if let Some(slot) = single_irq_slot(hw, free_mask, occupied_mask, id) {
                     self.spi_pending[word] &= !mask;
                     self.spi_pending_summary = 0; // Only enabled pending SPI in the VM.
-                    let pintid = self.spi_hw_irq[id];
-                    hw.write_lr(
+                    let pintid = self.take_spi_hw(id);
+                    self.install_lr(
+                        vcpu_idx,
                         slot,
                         ListRegister {
                             vintid: IrqId::new(id as u32),
@@ -530,6 +711,7 @@ impl VirtualGicV3 {
                             eoi_maintenance: pintid.is_none(),
                             state: LrState::Pending,
                         },
+                        hw,
                     );
                 }
                 ensure_hcr(hw, ich_hcr_el2::EN);
@@ -598,23 +780,9 @@ impl VirtualGicV3 {
             }
         }
 
-        if free_mask != 0 {
-            let mut top = TopKSelector::new(free_mask.count_ones() as usize);
-            self.collect_candidates(
-                vcpu,
-                vcpu_idx,
-                priv_ready,
-                spi_summary,
-                Some(&resident),
-                &mut top,
-            );
-            self.commit_top_k(vcpu_idx, free_mask, &top, hw);
-            return;
-        }
-
-        // All LRs are occupied: evict strictly lower-priority Pending-only LRs (never Active LRs)
-        // when higher-priority interrupts are waiting.
-        let mut top = TopKSelector::new(evictable_len);
+        // Free slots and evictable pending slots form one budget. Otherwise
+        // one free slot can hide a second urgent IRQ behind less urgent LRs.
+        let mut top = TopKSelector::new(free_mask.count_ones() as usize + evictable_len);
         self.collect_candidates(
             vcpu,
             vcpu_idx,
@@ -626,6 +794,12 @@ impl VirtualGicV3 {
         let mut any_spill = top.overflow;
         for idx in 0..top.len {
             let (cand_prio, cand_id) = top.get(idx);
+            if free_mask != 0 {
+                let slot = free_mask.trailing_zeros() as usize;
+                free_mask &= free_mask - 1;
+                self.write_irq_to_lr(vcpu_idx, slot, cand_id, hw);
+                continue;
+            }
             // Find the lowest-urgency (highest numeric priority) evictable Pending LR
             let mut worst_pos = None;
             let mut worst_prio = cand_prio;
@@ -640,7 +814,8 @@ impl VirtualGicV3 {
                 let (lr_idx, _lr_prio, evicted_irq) = evictable[pos];
                 evictable_len -= 1;
                 evictable[pos] = evictable[evictable_len];
-                self.set_pending_state(vcpu, evicted_irq, true);
+                self.requeue_lr(vcpu, lr_idx, evicted_irq);
+                self.unlink_lr(vcpu_idx, lr_idx);
                 self.write_irq_to_lr(vcpu_idx, lr_idx, cand_id, hw);
                 any_spill = true;
             } else {
@@ -683,7 +858,7 @@ impl VirtualGicV3 {
         while summary != 0 {
             let word = summary.trailing_zeros() as usize;
             summary &= summary - 1;
-            let mut spi_bits = self.spi_pending[word] & self.spi_enabled[word];
+            let mut spi_bits = self.ready_spis(word);
             while spi_bits != 0 {
                 let bit_idx = spi_bits.trailing_zeros() as usize;
                 spi_bits &= spi_bits - 1;
@@ -712,8 +887,15 @@ impl VirtualGicV3 {
         let (pintid, group1, priority) = if id < NUM_PRIVATE_IRQS {
             let res = {
                 let vs = &mut self.vcpus[vcpu_idx];
-                vs.pending &= !(1 << id);
-                (vs.hw_irq[id], (vs.group1 & (1 << id)) != 0, vs.priority[id])
+                let bit = 1 << id;
+                vs.pending &= !bit;
+                let pintid = if vs.queued_hw[0] & bit != 0 {
+                    vs.queued_hw[0] &= !bit;
+                    vs.hw_irq[id]
+                } else {
+                    None
+                };
+                (pintid, (vs.group1 & bit) != 0, vs.priority[id])
             };
             self.update_priv_summary(vcpu_idx);
             res
@@ -723,12 +905,13 @@ impl VirtualGicV3 {
             self.spi_pending[word] &= !bit;
             self.update_spi_summary(word);
             (
-                self.spi_hw_irq[id],
+                self.take_spi_hw(id),
                 (self.spi_group1[word] & bit) != 0,
                 self.spi_priority[id],
             )
         };
-        hw.write_lr(
+        self.install_lr(
+            vcpu_idx,
             lr_idx,
             ListRegister {
                 vintid: IrqId::new(id as u32),
@@ -738,6 +921,7 @@ impl VirtualGicV3 {
                 eoi_maintenance: pintid.is_none(),
                 state: LrState::Pending,
             },
+            hw,
         );
     }
 
@@ -826,11 +1010,11 @@ impl VirtualGicV3 {
             }
             o if (gicd::ISPENDR..gicd::ISPENDR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ISPENDR) / 4;
-                self.spi_pending.get(w).copied().unwrap_or(0) as u64
+                self.pending_spis(w) as u64
             }
             o if (gicd::ICPENDR..gicd::ICPENDR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ICPENDR) / 4;
-                self.spi_pending.get(w).copied().unwrap_or(0) as u64
+                self.pending_spis(w) as u64
             }
             o if (gicd::ISACTIVER..gicd::ISACTIVER + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ISACTIVER) / 4;
@@ -860,8 +1044,20 @@ impl VirtualGicV3 {
         self.emulate_gicd_write_with_targets(offset, size_bytes, val, |_| {});
     }
 
-    /// Report each pending SPI made deliverable by this write. The target
-    /// may be running on a different CPU, with no further traps of its own.
+    fn notify_spis(&self, word: usize, changed: u32, mut on_target: impl FnMut(usize)) {
+        if !self.distributor_enabled() {
+            return;
+        }
+        let mut bits = changed & self.ready_spis(word);
+        while bits != 0 {
+            let id = word * 32 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            on_target(self.spi_target[id].as_usize());
+        }
+    }
+
+    /// Report the vCPUs whose pending SPIs need delivery or withdrawal.
+    /// An affected CPU may be running with no further traps of its own.
     pub fn emulate_gicd_write_with_targets(
         &mut self,
         offset: usize,
@@ -869,17 +1065,6 @@ impl VirtualGicV3 {
         val: u64,
         mut on_target: impl FnMut(usize),
     ) {
-        let mut notify = |gic: &Self, word: usize, changed: u32| {
-            if !gic.distributor_enabled() {
-                return;
-            }
-            let mut bits = changed & gic.spi_pending[word] & gic.spi_enabled[word];
-            while bits != 0 {
-                let id = word * 32 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                on_target(gic.spi_target[id].as_usize());
-            }
-        };
         if (gicd::IROUTER..0x8000).contains(&offset) {
             let rel = offset - gicd::IROUTER;
             let intid = rel / 8;
@@ -898,7 +1083,10 @@ impl VirtualGicV3 {
             let target = self.resolve_irouter_target(updated);
             if self.spi_target[intid] != target {
                 self.spi_target[intid] = target;
-                notify(self, intid / 32, 1 << (intid % 32));
+                let word = intid / 32;
+                let bit = 1 << (intid % 32);
+                self.invalidate_spis(word, bit, LrChange::Refresh, &mut on_target);
+                self.notify_spis(word, bit, &mut on_target);
             }
             return;
         }
@@ -911,10 +1099,14 @@ impl VirtualGicV3 {
                 let was_enabled = self.distributor_enabled();
                 self.gicd_ctlr = (v32 & (gicd::CTLR_ENABLE_GRP0 | gicd::CTLR_ENABLE_GRP1_NS))
                     | gicd::CTLR_ARE_NS;
-                if !was_enabled && self.distributor_enabled() {
+                if was_enabled && !self.distributor_enabled() {
+                    for word in 1..num_words {
+                        self.invalidate_spis(word, u32::MAX, LrChange::Refresh, &mut on_target);
+                    }
+                } else if !was_enabled && self.distributor_enabled() {
                     let mut words = self.spi_pending_summary;
                     while words != 0 {
-                        notify(self, words.trailing_zeros() as usize, u32::MAX);
+                        self.notify_spis(words.trailing_zeros() as usize, u32::MAX, &mut on_target);
                         words &= words - 1;
                     }
                 }
@@ -922,7 +1114,9 @@ impl VirtualGicV3 {
             o if (gicd::IGROUPR..gicd::IGROUPR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::IGROUPR) / 4;
                 if w >= 1 && w < num_words {
+                    let changed = self.spi_group1[w] ^ v32;
                     self.spi_group1[w] = v32;
+                    self.invalidate_spis(w, changed, LrChange::Refresh, &mut on_target);
                 }
             }
             o if (gicd::ISENABLER..gicd::ISENABLER + bitmap_bytes).contains(&o) => {
@@ -931,29 +1125,37 @@ impl VirtualGicV3 {
                     let changed = v32 & !self.spi_enabled[w];
                     self.spi_enabled[w] |= v32;
                     self.update_spi_summary(w);
-                    notify(self, w, changed);
+                    self.notify_spis(w, changed, &mut on_target);
                 }
             }
             o if (gicd::ICENABLER..gicd::ICENABLER + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ICENABLER) / 4;
                 if w >= 1 && w < num_words {
                     self.spi_enabled[w] &= !v32;
+                    self.invalidate_spis(w, v32, LrChange::Refresh, &mut on_target);
                     self.update_spi_summary(w);
                 }
             }
             o if (gicd::ISPENDR..gicd::ISPENDR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ISPENDR) / 4;
                 if w >= 1 && w < num_words {
+                    // The remote owner may have acknowledged a listed SPI
+                    // without an intervening trap. Let it coalesce only if
+                    // its actual LR is still pending.
                     let changed = v32 & !self.spi_pending[w];
-                    self.spi_pending[w] |= v32;
+                    self.spi_pending[w] |= changed;
+                    self.latched_spis[w] |= v32;
+                    self.invalidate_spis(w, changed, LrChange::Repend, &mut on_target);
                     self.update_spi_summary(w);
-                    notify(self, w, changed);
+                    self.notify_spis(w, changed, &mut on_target);
                 }
             }
             o if (gicd::ICPENDR..gicd::ICPENDR + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ICPENDR) / 4;
                 if w >= 1 && w < num_words {
                     self.spi_pending[w] &= !v32;
+                    self.latched_spis[w] &= !v32;
+                    self.invalidate_spis(w, v32, LrChange::Cancel, &mut on_target);
                     self.update_spi_summary(w);
                 }
             }
@@ -961,23 +1163,38 @@ impl VirtualGicV3 {
                 let w = (o - gicd::ISACTIVER) / 4;
                 if w >= 1 && w < num_words {
                     self.spi_active[w] |= v32;
+                    self.invalidate_spis(w, v32, LrChange::SetActive, &mut on_target);
+                    self.update_spi_summary(w);
                 }
             }
             o if (gicd::ICACTIVER..gicd::ICACTIVER + bitmap_bytes).contains(&o) => {
                 let w = (o - gicd::ICACTIVER) / 4;
                 if w >= 1 && w < num_words {
+                    let cleared = self.spi_active[w] & v32;
                     self.spi_active[w] &= !v32;
+                    self.invalidate_spis(w, v32, LrChange::ClearActive, &mut on_target);
+                    self.update_spi_summary(w);
+                    self.notify_spis(w, cleared, &mut on_target);
                 }
             }
             o if (gicd::IPRIORITYR..gicd::IPRIORITYR + self.num_irqs).contains(&o) => {
                 let base = o - gicd::IPRIORITYR;
                 if base >= 32 {
-                    write_priority_le(
+                    let mut changed = write_priority_le(
                         &mut self.spi_priority[..self.num_irqs],
                         base,
                         size_bytes,
                         v32,
                     );
+                    while changed != 0 {
+                        let id = base + changed.trailing_zeros() as usize;
+                        changed &= changed - 1;
+                        let (word, bit) = (id / 32, 1 << (id % 32));
+                        self.invalidate_spis(word, bit, LrChange::Refresh, &mut on_target);
+                        // A spilled IRQ has no LR to invalidate. Its new priority
+                        // may now outrank every LR on a remote CPU.
+                        self.notify_spis(word, bit, &mut on_target);
+                    }
                 }
             }
             o if (gicd::ICFGR..gicd::ICFGR + num_words * 8).contains(&o) => {
@@ -1031,7 +1248,7 @@ impl VirtualGicV3 {
             gicr::WAKER => 0,
             gicr::IGROUPR0 => state.group1 as u64,
             gicr::ISENABLER0 | gicr::ICENABLER0 => state.enabled as u64,
-            gicr::ISPENDR0 | gicr::ICPENDR0 => state.pending as u64,
+            gicr::ISPENDR0 | gicr::ICPENDR0 => (state.pending | state.listed_pending(0)) as u64,
             gicr::ISACTIVER0 | gicr::ICACTIVER0 => state.active as u64,
             o if (gicr::IPRIORITYR0..gicr::IPRIORITYR0 + 32).contains(&o) => {
                 read_priority_le(&state.priority, o - gicr::IPRIORITYR0, size_bytes) as u64
@@ -1057,34 +1274,66 @@ impl VirtualGicV3 {
         size_bytes: u8,
         val: u64,
     ) {
+        self.emulate_gicr_write_and_notify(target_vcpu, offset, size_bytes, val);
+    }
+
+    /// Return whether an owning vCPU must be kicked to deliver or withdraw a private IRQ.
+    pub fn emulate_gicr_write_and_notify(
+        &mut self,
+        target_vcpu: VcpuId,
+        offset: usize,
+        size_bytes: u8,
+        val: u64,
+    ) -> bool {
         let vcpu_idx = target_vcpu.as_usize();
         let Some(state) = self.vcpus.get_mut(vcpu_idx) else {
-            return;
+            return false;
         };
+        let before = state.ready_private();
+        let dirty = state.dirty_lrs;
+        let releases = state.release_words;
         let v32 = val as u32;
         let mut touch_summary = false;
+        let mut reprioritized = 0;
         match offset {
-            gicr::IGROUPR0 => state.group1 = v32,
+            gicr::IGROUPR0 => {
+                state.invalidate_lrs(0, state.group1 ^ v32, LrChange::Refresh);
+                state.group1 = v32;
+            }
             gicr::ISENABLER0 => {
                 state.enabled |= v32;
                 touch_summary = true;
             }
             gicr::ICENABLER0 => {
                 state.enabled &= !v32 | 0xFFFF; // SGIs remain enabled
+                state.invalidate_lrs(0, v32 & !0xFFFF, LrChange::Refresh);
                 touch_summary = true;
             }
             gicr::ISPENDR0 => {
+                state.invalidate_lrs(0, v32 & !state.pending, LrChange::Repend);
                 state.pending |= v32;
                 touch_summary = true;
             }
             gicr::ICPENDR0 => {
                 state.pending &= !v32;
+                state.invalidate_lrs(0, v32, LrChange::Cancel);
                 touch_summary = true;
             }
-            gicr::ISACTIVER0 => state.active |= v32,
-            gicr::ICACTIVER0 => state.active &= !v32,
+            gicr::ISACTIVER0 => {
+                state.active |= v32;
+                state.invalidate_lrs(0, v32, LrChange::SetActive);
+                touch_summary = true;
+            }
+            gicr::ICACTIVER0 => {
+                state.active &= !v32;
+                state.invalidate_lrs(0, v32, LrChange::ClearActive);
+                touch_summary = true;
+            }
             o if (gicr::IPRIORITYR0..gicr::IPRIORITYR0 + 32).contains(&o) => {
-                write_priority_le(&mut state.priority, o - gicr::IPRIORITYR0, size_bytes, v32);
+                let base = o - gicr::IPRIORITYR0;
+                reprioritized =
+                    write_priority_le(&mut state.priority, base, size_bytes, v32) << base;
+                state.invalidate_lrs(0, reprioritized, LrChange::Refresh);
             }
             o if o == gicr::ICFGR0 + 4 => {
                 let ppi_edge = compress_32_to_16_icfgr(v32);
@@ -1092,9 +1341,15 @@ impl VirtualGicV3 {
             }
             _ => {}
         }
+        let refresh = state.dirty_lrs != dirty || state.release_words != releases;
+        let notify = (state.ready_private() & (!before | reprioritized)) != 0 || refresh;
+        if refresh {
+            self.schedule_refresh(vcpu_idx);
+        }
         if touch_summary {
             self.update_priv_summary(vcpu_idx);
         }
+        notify
     }
 
     /// Returns the configured [`TriggerMode`] for `virq` on `vcpu`.
@@ -1138,9 +1393,11 @@ impl VirtualGicV3 {
         if id < NUM_PRIVATE_IRQS {
             if let Some(s) = self.vcpus.get_mut(vcpu.as_usize()) {
                 set_bit_u32(&mut s.active, 1 << id, active);
+                self.update_priv_summary(vcpu.as_usize());
             }
         } else if id < self.num_irqs {
             set_bit_u32(&mut self.spi_active[id / 32], 1u32 << (id % 32), active);
+            self.update_spi_summary(id / 32);
         }
     }
 }
@@ -1249,19 +1506,24 @@ fn read_priority_le(bytes: &[u8], offset: usize, size_bytes: u8) -> u32 {
     }
 }
 
-fn write_priority_le(bytes: &mut [u8], offset: usize, size_bytes: u8, val: u32) {
-    match size_bytes {
-        1 => {
-            if let Some(slot) = bytes.get_mut(offset) {
-                *slot = val as u8;
-            }
+/// Return a mask of changed INTIDs relative to the first byte written.
+fn write_priority_le(bytes: &mut [u8], offset: usize, size_bytes: u8, val: u32) -> u32 {
+    let width = match size_bytes {
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let Some(slots) = bytes.get_mut(offset..offset + width) else {
+        return 0;
+    };
+    let mut changed = 0;
+    for (i, (slot, value)) in slots.iter_mut().zip(val.to_le_bytes()).enumerate() {
+        if *slot != value {
+            *slot = value;
+            changed |= 1 << i;
         }
-        2 if offset + 2 <= bytes.len() => {
-            let le = (val as u16).to_le_bytes();
-            bytes[offset..offset + 2].copy_from_slice(&le);
-        }
-        _ => write_u32_le(bytes, offset, val),
     }
+    changed
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
@@ -1274,13 +1536,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
-}
-
-fn write_u32_le(bytes: &mut [u8], offset: usize, val: u32) {
-    if offset + 4 <= bytes.len() {
-        let le = val.to_le_bytes();
-        bytes[offset..offset + 4].copy_from_slice(&le);
-    }
 }
 
 fn expand_16_to_32_icfgr(bits16: u32) -> u32 {
@@ -1332,6 +1587,7 @@ mod tests {
         elrsr_reads: core::cell::Cell<usize>,
         hcr: u64,
         eisr: u64,
+        deactivated: Vec<IrqId>,
         lrs: [ListRegister; 16],
     }
 
@@ -1342,6 +1598,7 @@ mod tests {
                 elrsr_reads: core::cell::Cell::new(0),
                 hcr: 0,
                 eisr: 0,
+                deactivated: Vec::new(),
                 lrs: [ListRegister::EMPTY; 16],
             }
         }
@@ -1373,9 +1630,479 @@ mod tests {
         fn read_lr(&self, idx: usize) -> ListRegister {
             self.lrs[idx]
         }
+        fn deactivate(&mut self, irq: IrqId) {
+            self.deactivated.push(irq);
+        }
         fn write_lr(&mut self, idx: usize, lr: ListRegister) {
             self.lrs[idx] = lr;
         }
+    }
+
+    #[test]
+    fn resident_spi_matches_two_cpu_pending_and_active_model() {
+        let mut gic = VirtualGicV3::new(2, 64);
+        let mut banks = [MockLrs::new(1), MockLrs::new(1)];
+        let (mut distributor, mut enabled, mut pending) = (false, false, false);
+        let mut active: Option<usize> = None;
+        let mut target = 0;
+        let mut priority = 0xa0;
+        let mut seed = 0x6972_7133_u32;
+        // The model has a *single* pending bit and a separate active owner.
+        // Alternate bank order, including syncing the new target first.
+        for step in 0..16_384 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            match seed % 12 {
+                0 => {
+                    distributor = !distributor;
+                    gic.emulate_gicd_write(gicd::CTLR, 4, u64::from(distributor) << 1);
+                }
+                1 => {
+                    enabled = !enabled;
+                    let reg = if enabled {
+                        gicd::ISENABLER
+                    } else {
+                        gicd::ICENABLER
+                    };
+                    gic.emulate_gicd_write(reg + 4, 4, 2);
+                }
+                2 => {
+                    pending = false;
+                    gic.emulate_gicd_write(gicd::ICPENDR + 4, 4, 2);
+                }
+                3 | 4 => {
+                    target ^= 1;
+                    gic.emulate_gicd_write(gicd::IROUTER + 33 * 8, 8, target as u64);
+                }
+                5 => {
+                    priority = (seed >> 16) as u8;
+                    gic.emulate_gicd_write(gicd::IPRIORITYR + 33, 1, priority as u64);
+                }
+                6 | 7 => {
+                    if let Some(owner) = active.take() {
+                        banks[owner].eisr = 1;
+                    } else if distributor && enabled && pending {
+                        banks[target].lrs[0].state = LrState::Active;
+                        active = Some(target);
+                        pending = false;
+                    }
+                }
+                8 => {
+                    // A pending SPI survives power-off and first re-entry.
+                    gic.retire_lrs(VcpuId::new(target as u16));
+                    banks[target] = MockLrs::new(1);
+                    if active == Some(target) {
+                        active = None;
+                    }
+                }
+                _ => {
+                    pending = true;
+                    gic.emulate_gicd_write(gicd::ISPENDR + 4, 4, 2);
+                }
+            }
+            for index in [step % 2, 1 - step % 2] {
+                let cpu = VcpuId::new(index as u16);
+                gic.sync_from_lrs(cpu, &mut banks[index]);
+                banks[index].eisr = 0;
+                gic.sync_to_lrs(cpu, &mut banks[index]);
+            }
+            let kicks = gic.take_deferred_kicks();
+            assert!(kicks == 0 || kicks == 1 << target);
+            if kicks != 0 {
+                gic.sync_to_lrs(VcpuId::new(target as u16), &mut banks[target]);
+            }
+            assert_eq!(
+                gic.emulate_gicd_read(gicd::ISPENDR + 4, 4),
+                u64::from(pending) << 1,
+                "step {step}"
+            );
+            assert_eq!(
+                gic.emulate_gicd_read(gicd::ISACTIVER + 4, 4),
+                u64::from(active.is_some()) << 1
+            );
+            for (index, bank) in banks.iter().enumerate() {
+                let expected = if active == Some(index) {
+                    LrState::Active
+                } else if active.is_none() && target == index && pending && enabled && distributor {
+                    assert_eq!(bank.lrs[0].priority, priority);
+                    LrState::Pending
+                } else {
+                    LrState::Invalid
+                };
+                assert_eq!(bank.lrs[0].state, expected, "step {step}, vCPU {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_priority_writes_reconsider_spilled_irqs_only_for_changed_targets() {
+        let mut gic = VirtualGicV3::new(2, 64);
+        let mut hw = MockLrs::new(1);
+        let cpu = VcpuId::new(1);
+        gic.inject_irq(cpu, IrqId::new(7), None);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0].vintid, IrqId::new(7));
+
+        // While disabled a priority change alone cannot deliver PPI 23.
+        gic.emulate_gicr_write(cpu, gicr::ISPENDR0, 1 << 23);
+        let priority = gicr::IPRIORITYR0 + 20;
+        assert!(!gic.emulate_gicr_write_and_notify(cpu, priority, 4, 0xb0a0_a0a0));
+        gic.emulate_gicr_write(cpu, gicr::ISENABLER0, 1 << 23);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert!(gic.is_pending(cpu, IrqId::new(23)));
+        assert!(gic.emulate_gicr_write_and_notify(cpu, priority, 4, 0x40a0_a0a0));
+        assert!(!gic.emulate_gicr_write_and_notify(cpu, priority, 4, 0x40a0_a0a0));
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0].vintid, IrqId::new(23));
+
+        // Both SPI 32 and 33 are pending, but only 33's priority changes.
+        gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+        gic.emulate_gicd_write(gicd::IROUTER + 33 * 8, 8, 1);
+        gic.emulate_gicd_write(gicd::ISENABLER + 4, 4, 3);
+        gic.emulate_gicd_write(gicd::ISPENDR + 4, 4, 3);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert!(gic.is_pending(cpu, IrqId::new(33)));
+        let mut targets = Vec::new();
+        for _ in 0..2 {
+            gic.emulate_gicd_write_with_targets(gicd::IPRIORITYR + 32, 4, 0xa0a0_10a0, |i| {
+                targets.push(i)
+            });
+        }
+        assert_eq!(targets, [1]);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0].vintid, IrqId::new(33));
+        assert_eq!(hw.lrs[0].priority, 0x10);
+        assert!(gic.is_pending(cpu, IrqId::new(23)));
+        assert!(gic.is_pending(VcpuId::BSP, IrqId::new(32)));
+    }
+
+    #[test]
+    fn pending_lrs_compete_with_new_irqs_even_with_one_free_slot() {
+        let mut gic = VirtualGicV3::new(1, 64);
+        let mut hw = MockLrs::new(3);
+        let cpu = VcpuId::BSP;
+        gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+        gic.emulate_gicd_write(gicd::ISENABLER + 4, 4, 0x0f);
+        gic.emulate_gicd_write(gicd::IPRIORITYR + 32, 4, 0x2010_f0e0);
+        gic.emulate_gicd_write(gicd::ISPENDR + 4, 4, 0x03);
+        gic.sync_to_lrs(cpu, &mut hw);
+        gic.emulate_gicd_write(gicd::ISPENDR + 4, 4, 0x0c);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0].vintid, IrqId::new(32));
+        assert_eq!(hw.lrs[1].vintid, IrqId::new(35));
+        assert_eq!(hw.lrs[2].vintid, IrqId::new(34));
+        assert!(gic.is_pending(cpu, IrqId::new(33)));
+        assert_ne!(hw.hcr & ich_hcr_el2::UIE, 0);
+        assert_eq!(gic.emulate_gicd_read(gicd::ISPENDR + 4, 4), 0xf);
+    }
+
+    #[test]
+    fn cancellation_releases_only_real_hardware_acknowledgements_once() {
+        let cpu = VcpuId::BSP;
+        for mask_first in [false, true] {
+            for id in [27, 35] {
+                let mut gic = VirtualGicV3::new(1, 64);
+                let mut hw = MockLrs::new(1);
+                let irq = IrqId::new(id);
+                let physical = IrqId::new(if id == 27 { 27 } else { 99 });
+                let write = |gic: &mut VirtualGicV3, reg| {
+                    let mask = 1 << (id % 32);
+                    if id < 32 {
+                        gic.emulate_gicr_write(cpu, gicr::SGI_BASE + reg, mask);
+                    } else {
+                        gic.emulate_gicd_write(reg + 4, 4, mask);
+                    }
+                };
+                gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+                write(&mut gic, gicd::ISENABLER);
+                assert!(gic.inject_irq(cpu, irq, Some(physical)));
+                gic.sync_to_lrs(cpu, &mut hw);
+                assert_eq!(hw.lrs[0].pintid, Some(physical));
+                if mask_first {
+                    write(&mut gic, gicd::ICENABLER);
+                    gic.sync_to_lrs(cpu, &mut hw);
+                    assert!(gic.is_pending(cpu, irq));
+                    assert!(hw.deactivated.is_empty());
+                }
+                write(&mut gic, gicd::ICPENDR);
+                write(&mut gic, gicd::ICPENDR);
+                gic.sync_to_lrs(cpu, &mut hw);
+                assert_eq!(hw.lrs[0], ListRegister::EMPTY);
+                assert_eq!(hw.deactivated, [physical]);
+                // A software write after a real timer cannot delegate EOI
+                // to a physical IRQ which has not been acknowledged.
+                write(&mut gic, gicd::ISENABLER);
+                write(&mut gic, gicd::ISPENDR);
+                gic.sync_to_lrs(cpu, &mut hw);
+                assert_eq!(hw.lrs[0].vintid, irq);
+                assert_eq!(hw.lrs[0].pintid, None);
+                write(&mut gic, gicd::ICPENDR);
+                gic.sync_to_lrs(cpu, &mut hw);
+                assert_eq!(hw.deactivated, [physical]);
+            }
+        }
+    }
+
+    #[test]
+    fn physical_arrival_coalesces_before_ack_but_survives_during_service() {
+        for active in [false, true] {
+            for id in [27, 33] {
+                let mut gic = VirtualGicV3::new(2, 64);
+                let mut hw = MockLrs::new(2);
+                let owner = VcpuId::new(1);
+                let irq = IrqId::new(id);
+                let bit = 1 << (id % 32);
+                let source = if id == 27 {
+                    gic.emulate_gicr_write(owner, gicr::ISENABLER0, bit);
+                    gic.emulate_gicr_write(owner, gicr::ISPENDR0, bit);
+                    owner
+                } else {
+                    gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+                    gic.emulate_gicd_write(gicd::IROUTER + 33 * 8, 8, 1);
+                    gic.emulate_gicd_write(gicd::ISENABLER + 4, 4, bit);
+                    gic.emulate_gicd_write(gicd::ISPENDR + 4, 4, bit);
+                    VcpuId::BSP
+                };
+                gic.sync_to_lrs(owner, &mut hw);
+                assert_eq!(hw.lrs[0].vintid, irq);
+                assert_eq!(hw.lrs[0].pintid, None);
+                if active {
+                    hw.lrs[0].state = LrState::Active;
+                }
+                // The SPI arrives on another CPU before this owner's next exit.
+                gic.inject_irq(source, irq, Some(irq));
+                assert_eq!(gic.take_deferred_kicks(), if id == 33 { 2 } else { 0 });
+                gic.sync_from_lrs(owner, &mut hw);
+                gic.sync_to_lrs(owner, &mut hw);
+                if active {
+                    assert_eq!(hw.lrs[0].state, LrState::Active);
+                    assert_eq!(hw.lrs[0].pintid, None);
+                    hw.eisr = 1;
+                    gic.handle_maintenance_irq(owner, &mut hw);
+                    hw.eisr = 0;
+                }
+                assert_eq!(hw.lrs[0].state, LrState::Pending);
+                assert_eq!(hw.lrs[0].pintid, Some(irq));
+                assert_eq!(hw.lrs[1], ListRegister::EMPTY);
+                hw.lrs[0] = ListRegister::EMPTY;
+                gic.sync_from_lrs(owner, &mut hw);
+                gic.sync_to_lrs(owner, &mut hw);
+                assert_eq!(hw.lrs[0], ListRegister::EMPTY);
+                assert!(hw.deactivated.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn deassertion_preserves_only_the_software_pending_spi() {
+        let mut gic = VirtualGicV3::new(1, 64);
+        let mut hw = MockLrs::new(1);
+        let cpu = VcpuId::BSP;
+        let uart = IrqId::new(33);
+        gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+        gic.emulate_gicd_write(gicd::ISENABLER + 4, 4, 2);
+        // An explicit write survives both before and after LR installation.
+        gic.emulate_gicd_write(gicd::ISPENDR + 4, 4, 2);
+        gic.deassert_spi(uart);
+        gic.sync_to_lrs(cpu, &mut hw);
+        gic.inject_irq(cpu, uart, None);
+        gic.deassert_spi(uart);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0].vintid, uart);
+        assert!(!gic.is_pending(cpu, uart));
+        // A temporary mask puts the latch back in the software queue.
+        gic.emulate_gicd_write(gicd::ICENABLER + 4, 4, 2);
+        gic.sync_to_lrs(cpu, &mut hw);
+        gic.deassert_spi(uart);
+        assert!(gic.is_pending(cpu, uart));
+        gic.emulate_gicd_write(gicd::ISENABLER + 4, 4, 2);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0].vintid, uart);
+        hw.eisr = 1;
+        gic.handle_maintenance_irq(cpu, &mut hw);
+        hw.eisr = 0;
+        // No stale latch can keep a later level-only occurrence alive.
+        gic.inject_irq(cpu, uart, None);
+        gic.sync_to_lrs(cpu, &mut hw);
+        gic.deassert_spi(uart);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert_eq!(hw.lrs[0], ListRegister::EMPTY);
+    }
+
+    #[test]
+    fn guest_active_blocks_pending_and_resident_irqs_until_clear() {
+        let owner = VcpuId::new(1);
+        for resident in [false, true] {
+            for id in [27, 35] {
+                let mut gic = VirtualGicV3::new(2, 64);
+                let mut hw = MockLrs::new(2);
+                let irq = IrqId::new(id);
+                let bit = 1 << (id % 32);
+                let write = |gic: &mut VirtualGicV3, reg| {
+                    if id < 32 {
+                        return gic.emulate_gicr_write_and_notify(
+                            owner,
+                            gicr::SGI_BASE + reg,
+                            4,
+                            bit,
+                        );
+                    }
+                    let mut targets = Vec::new();
+                    gic.emulate_gicd_write_with_targets(reg + 4, 4, bit, |i| targets.push(i));
+                    assert!(targets.is_empty() || targets == [owner.as_usize()]);
+                    !targets.is_empty()
+                };
+                gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+                gic.emulate_gicd_write(gicd::IROUTER + 35 * 8, 8, 1);
+                write(&mut gic, gicd::ISENABLER);
+                if resident {
+                    assert!(write(&mut gic, gicd::ISPENDR));
+                    gic.sync_to_lrs(owner, &mut hw);
+                    assert_eq!(hw.lrs[0].state, LrState::Pending);
+                    assert!(write(&mut gic, gicd::ISACTIVER));
+                } else {
+                    write(&mut gic, gicd::ISACTIVER);
+                    assert!(!write(&mut gic, gicd::ISPENDR));
+                }
+
+                gic.sync_from_lrs(owner, &mut hw);
+                gic.sync_to_lrs(owner, &mut hw);
+                assert_eq!(hw.lrs[0], ListRegister::EMPTY);
+                assert!(gic.is_pending(owner, irq));
+                assert_eq!(gic.direct_ppi_lr(owner, irq), None);
+                assert!(write(&mut gic, gicd::ICACTIVER));
+                gic.sync_to_lrs(owner, &mut hw);
+                assert_eq!(hw.lrs[0].vintid, irq);
+                assert_eq!(hw.lrs[0].state, LrState::Pending);
+                assert!(!gic.is_pending(owner, irq));
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_repend_drops_physical_ack_once_at_deactivation() {
+        let cpu = VcpuId::BSP;
+        let timer = IrqId::new(27);
+        let bit = 1 << 27;
+        for cancel in [false, true] {
+            for explicit_clear in [false, true] {
+                let mut gic = VirtualGicV3::new(1, 64);
+                let mut hw = MockLrs::new(2);
+                gic.emulate_gicr_write(cpu, gicr::ISENABLER0, bit);
+                gic.inject_irq(cpu, timer, Some(timer));
+                gic.sync_to_lrs(cpu, &mut hw);
+                hw.lrs[0].state = LrState::Active;
+                gic.sync_from_lrs(cpu, &mut hw);
+                gic.emulate_gicr_write(cpu, gicr::ISPENDR0, bit);
+                gic.sync_to_lrs(cpu, &mut hw);
+                assert_eq!(hw.lrs[0].state, LrState::Active);
+                assert_eq!(hw.lrs[0].pintid, None);
+                assert!(hw.lrs[0].eoi_maintenance);
+                assert_eq!(hw.lrs[1], ListRegister::EMPTY);
+                if cancel {
+                    gic.emulate_gicr_write(cpu, gicr::ICPENDR0, bit);
+                    gic.sync_to_lrs(cpu, &mut hw);
+                }
+                assert_eq!(gic.emulate_gicr_read(cpu, gicr::ISACTIVER0), bit);
+                assert!(hw.deactivated.is_empty());
+                if explicit_clear {
+                    gic.emulate_gicr_write(cpu, gicr::ICACTIVER0, bit);
+                    gic.sync_to_lrs(cpu, &mut hw);
+                } else {
+                    hw.eisr = 1;
+                    gic.handle_maintenance_irq(cpu, &mut hw);
+                    hw.eisr = 0;
+                }
+                assert_eq!(gic.emulate_gicr_read(cpu, gicr::ISACTIVER0), 0);
+                if !cancel {
+                    assert_eq!(hw.lrs[0].vintid, timer);
+                    assert_eq!(hw.lrs[0].pintid, None);
+                    assert_eq!(hw.lrs[0].state, LrState::Pending);
+                    hw.eisr = 1;
+                    gic.handle_maintenance_irq(cpu, &mut hw);
+                    hw.eisr = 0;
+                }
+                gic.sync_from_lrs(cpu, &mut hw);
+                gic.sync_to_lrs(cpu, &mut hw);
+                assert_eq!(hw.lrs[0], ListRegister::EMPTY);
+                assert_eq!(hw.deactivated, [timer]);
+            }
+        }
+    }
+
+    #[test]
+    fn re_pended_spi_follows_new_route_after_hardware_eoi() {
+        let mut gic = VirtualGicV3::new(2, 64);
+        let mut hw = MockLrs::new(1);
+        let mut remote = MockLrs::new(1);
+        let cpu = VcpuId::BSP;
+        let irq = IrqId::new(33);
+        let physical = IrqId::new(99);
+        gic.emulate_gicd_write(gicd::CTLR, 4, 2);
+        gic.emulate_gicd_write(gicd::ISENABLER + 4, 4, 2);
+        gic.inject_irq(cpu, irq, Some(physical));
+        gic.sync_to_lrs(cpu, &mut hw);
+        hw.lrs[0].state = LrState::Active;
+        gic.sync_from_lrs(cpu, &mut hw);
+        gic.emulate_gicd_write(gicd::IROUTER + 33 * 8, 8, 1);
+        let mut targets = Vec::new();
+        gic.emulate_gicd_write_with_targets(gicd::ISPENDR + 4, 4, 2, |i| targets.push(i));
+        assert_eq!(targets, [0]);
+        gic.sync_to_lrs(cpu, &mut hw);
+        assert!(hw.lrs[0].eoi_maintenance);
+        gic.sync_to_lrs(VcpuId::new(1), &mut remote);
+        assert_eq!(remote.lrs[0], ListRegister::EMPTY);
+        hw.eisr = 1;
+        gic.handle_maintenance_irq(cpu, &mut hw);
+        assert_eq!(hw.deactivated, [physical]);
+        assert_eq!(gic.take_deferred_kicks(), 1 << 1);
+        gic.sync_to_lrs(VcpuId::new(1), &mut remote);
+        assert_eq!(remote.lrs[0].vintid, irq);
+        assert_eq!(remote.lrs[0].pintid, None);
+    }
+
+    #[test]
+    fn cpu_off_preserves_software_repend_without_reusing_old_timer_ack() {
+        let mut gic = VirtualGicV3::new(1, 64);
+        let mut hw = MockLrs::new(1);
+        let cpu = VcpuId::BSP;
+        let timer = IrqId::new(27);
+        gic.emulate_gicr_write(cpu, gicr::ISENABLER0, 1 << 27);
+        gic.inject_irq(cpu, timer, Some(timer));
+        gic.sync_to_lrs(cpu, &mut hw);
+        hw.lrs[0].state = LrState::Active;
+        gic.sync_from_lrs(cpu, &mut hw);
+        gic.emulate_gicr_write(cpu, gicr::ISPENDR0, 1 << 27);
+        gic.sync_to_lrs(cpu, &mut hw);
+        gic.retire_lrs(cpu);
+        // CPU_OFF quiesces the physical timer and resets the interface.
+        let mut restarted = MockLrs::new(1);
+        gic.sync_to_lrs(cpu, &mut restarted);
+        assert_eq!(restarted.lrs[0].vintid, timer);
+        assert_eq!(restarted.lrs[0].pintid, None);
+        restarted.eisr = 1;
+        gic.handle_maintenance_irq(cpu, &mut restarted);
+        assert_eq!(restarted.lrs[0], ListRegister::EMPTY);
+        assert!(restarted.deactivated.is_empty());
+    }
+
+    #[test]
+    fn hardware_eoi_without_maintenance_retires_the_active_shadow() {
+        let mut gic = VirtualGicV3::new(1, 64);
+        let mut hw = MockLrs::new(2);
+        let cpu = VcpuId::BSP;
+        let timer = IrqId::new(27);
+        gic.emulate_gicr_write(cpu, gicr::ISENABLER0, 1 << 27);
+        gic.inject_irq(cpu, timer, Some(timer));
+        gic.sync_to_lrs(cpu, &mut hw);
+        hw.lrs[0].state = LrState::Active;
+        gic.sync_from_lrs(cpu, &mut hw);
+        assert_eq!(gic.emulate_gicr_read(cpu, gicr::ISACTIVER0), 1 << 27);
+        hw.lrs[0] = ListRegister::EMPTY;
+        gic.sync_from_lrs(cpu, &mut hw);
+        assert_eq!(gic.emulate_gicr_read(cpu, gicr::ISACTIVER0), 0);
+        assert!(hw.deactivated.is_empty());
     }
 
     #[test]

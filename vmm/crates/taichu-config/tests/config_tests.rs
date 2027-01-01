@@ -230,6 +230,40 @@ fn h1cfg_binary_codec_roundtrip_and_crc_corruption_rejection() {
 }
 
 #[test]
+fn dts_does_not_assign_spi_zero_to_a_polling_uart() {
+    let mut cfg = qemu_virt_preset();
+    for irq in [0, 32, 33] {
+        cfg.platform.uart.irq = irq;
+        let dts = export_system_dts(&cfg);
+        let (_, uart) = dts.split_once("hyper-console@").unwrap();
+        let (uart, _) = uart.split_once("};").unwrap();
+        if irq == 0 {
+            assert!(!uart.contains("interrupts"), "{uart}");
+        } else {
+            assert!(uart.contains(&format!("interrupts = <0 0x{:x} 4>;", irq - 32)));
+        }
+    }
+}
+
+#[test]
+fn device_tree_strings_keep_their_utf8_bytes_after_dtc() {
+    let mut cfg = qemu_virt_preset();
+    let label = "test\u{85}abc\u{1f}abc 设备\\\"";
+    cfg.ivshmem_channels[0].name = label.into();
+    cfg.vms[0].os_images.bootargs = label.into();
+    let expected = format!("{label}\0");
+    for dts in [
+        export_system_dts(&cfg),
+        export_vm_dts(&cfg, &cfg.vms[0].name).unwrap(),
+    ] {
+        let dtb = compile_dts_to_dtb(&dts).unwrap();
+        assert!(dtb
+            .windows(expected.len())
+            .any(|s| s == expected.as_bytes()));
+    }
+}
+
+#[test]
 fn dts_generation_and_live_dtc_compilation() {
     for info in list_board_presets() {
         let cfg = preset_by_id(&info.id).unwrap();
@@ -281,7 +315,7 @@ fn qemu_script_exporter_produces_expected_artifact() {
     assert!(script.contains("-dtb 'system.dtb'"));
     assert!(!script.contains("loader,file=system.dtb"));
     assert!(!script.contains("-kernel "));
-    assert_eq!(script.matches("taichu-kernel.bin").count(), 1);
+    assert_eq!(script.matches("loader,file=taichu-kernel.bin").count(), 1);
     assert!(script.contains("loader,file=taichu-kernel.bin,addr=0x40200000,cpu-num=0"));
     assert_eq!(cfg.boot_metadata.load_addr, 0x4020_0000);
 
@@ -304,6 +338,96 @@ fn qemu_script_exporter_produces_expected_artifact() {
     }
     cfg.platform.ram_regions[0].size = (512 << 20) + 4096;
     assert!(export_qemu_script(&cfg, &Default::default()).contains("-m 513M"));
+}
+
+#[test]
+fn qemu_memory_includes_holes_below_the_last_guest_bank() {
+    let mut cfg = taichu_config::qemu_dual_os_preset();
+    cfg.platform.ram_regions = vec![
+        MemoryRegion::ram("low", 0x4000_0000, 0x3020_0000),
+        MemoryRegion::ram("high", 0x7200_0000, 0x0800_0000),
+    ];
+    assert!(validate_config(&cfg).valid);
+    let script = export_qemu_script(&cfg, &QemuLaunchOptions::default());
+    assert!(script.contains("-m 928M"), "{script}");
+    assert!(script.contains("loader,file=guest-images/freertos.bin"));
+    cfg.platform.ram_regions.reverse();
+    assert_eq!(
+        script,
+        export_qemu_script(&cfg, &QemuLaunchOptions::default())
+    );
+}
+
+#[test]
+fn qemu_backends_are_unique_even_with_guest_local_device_names() {
+    let mut cfg = qemu_virt_preset();
+    cfg.vms[0].virtio_devices[0].name = "0 根磁盘".into();
+    cfg.vms[1].virtio_devices = cfg.vms[0].virtio_devices.clone();
+    cfg.vms[1].virtio_devices[0].backend_path = "second, disk.img".into();
+    cfg.vms[1].virtio_devices[1].mac_addr = None;
+    assert!(validate_config(&cfg).valid);
+
+    let script = export_qemu_script(&cfg, &Default::default());
+    for (index, file) in ["nand_flash.img", "second,, disk.img"].iter().enumerate() {
+        assert!(script.contains(&format!("file={file},format=raw,id=vm{index}-dev0'")));
+        assert!(script.contains(&format!("virtio-blk-device,drive=vm{index}-dev0'")));
+        assert!(script.contains(&format!("user,id=vm{index}-dev1'")));
+    }
+    assert!(script.contains("virtio-net-device,netdev=vm0-dev1,mac=52:54:aa:bb:cc:dd'"));
+    assert!(script.contains("virtio-net-device,netdev=vm1-dev1'"));
+}
+
+#[test]
+fn qemu_writable_disks_must_be_distinct_and_are_never_renamed_by_autofix() {
+    let mut cfg = qemu_virt_preset();
+    cfg.vms[1].virtio_devices = cfg.vms[0].virtio_devices.clone();
+    cfg.vms[0].virtio_devices[0].backend_path = "dir/disk.img".into();
+    for path in [
+        "dir/disk.img",
+        "./dir//./disk.img",
+        "dir/temp/../disk.img",
+        "file:./dir/disk.img",
+        "",
+        ".",
+        "file:",
+        "file:..",
+        r#"json:{"driver":"file","filename":"disk.img"}"#,
+        "disk.img/",
+        "disk.img/.",
+        "disk\0.img",
+    ] {
+        cfg.vms[1].virtio_devices[0].backend_path = path.into();
+        let before = cfg.clone();
+        let report = auto_fix_config(&mut cfg).validation_after;
+        assert_eq!(cfg, before);
+        assert!(!report.valid);
+        assert_eq!(report.diagnostics.len(), 1);
+        let diag = &report.diagnostics[0];
+        let code = if path.contains("dir") {
+            "QEMU_DISK_CONFLICT"
+        } else {
+            "QEMU_DISK_PATH_INVALID"
+        };
+        assert_eq!(diag.code, code, "{path}");
+        assert_eq!(diag.path, "vms[1].virtio_devices[0].backend_path");
+        if code == "QEMU_DISK_PATH_INVALID" {
+            let script = export_qemu_script(&cfg, &Default::default());
+            assert!(!script.contains("exec "), "{path}");
+            assert!(script.ends_with("exit 1\n"));
+        }
+    }
+    for path in [
+        "/dir/disk.img",
+        "../dir/disk.img",
+        "./file:dir/disk.img",
+        "./json:disk.img",
+    ] {
+        cfg.vms[1].virtio_devices[0].backend_path = path.into();
+        assert!(validate_config(&cfg).valid, "{path}");
+    }
+    cfg.vms[0].virtio_devices[0].backend_path = "/dir/disk.img".into();
+    cfg.vms[1].virtio_devices[0].backend_path = "file:/../dir/disk.img".into();
+    assert!(!validate_config(&cfg).valid);
 }
 
 #[test]

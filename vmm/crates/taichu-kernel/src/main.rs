@@ -10,25 +10,25 @@ extern crate alloc;
 
 mod allocator;
 mod console;
-mod platform;
-mod profile;
-mod stage1;
+#[cfg(feature = "rk3588-qual")]
+mod dsu_probe;
+#[cfg(not(feature = "dual-os"))]
+mod guest;
 #[cfg(feature = "dual-os")]
 mod lifecycle;
 #[cfg(feature = "dual-os")]
 mod linux_cpu;
-#[cfg(feature = "rk3588-qual")]
-mod rtos_timer;
-#[cfg(feature = "rk3588-qual")]
-mod dsu_probe;
 #[cfg(all(feature = "rk3588", feature = "dual-os"))]
 mod linux_restart;
-#[cfg(not(feature = "dual-os"))]
-mod guest;
+mod platform;
+mod profile;
+#[cfg(feature = "rk3588-qual")]
+mod rtos_timer;
+mod stage1;
 
+use core::panic::PanicInfo;
 #[cfg(feature = "dual-os")]
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::panic::PanicInfo;
 
 use taichu_arch::context::{
     enter_trap_frame, install_vectors, register_trap_handler, ExceptionSource, TrapFrame,
@@ -39,37 +39,36 @@ use taichu_arch::gicv3::{
 };
 use taichu_arch::gicv3::{read_icc_iar1_el1, write_icc_dir_el1, write_icc_eoir1_el1};
 use taichu_arch::mmu::Stage2PageTable;
-#[cfg(feature = "dual-os")]
-use taichu_arch::sysreg::{read_mpidr_el1, smc_call};
 use taichu_arch::sysreg::{
     cnthctl_el2, current_el, physical_address_size, read_elr_el2, read_esr_el2, read_far_el2,
     supports_16bit_vmids, wfi, write_cnthctl_el2, write_cntvoff_el2, write_hcr_el2,
     write_vmpidr_el2, write_vtcr_el2, write_vttbr_el2, ExceptionClass,
 };
 #[cfg(feature = "dual-os")]
-use taichu_arch::timer::timer_irq;
+use taichu_arch::sysreg::{read_mpidr_el1, smc_call};
 #[cfg(not(feature = "dual-os"))]
 use taichu_arch::timer::ticks_to_ns;
+#[cfg(feature = "dual-os")]
+use taichu_arch::timer::timer_irq;
 use taichu_arch::timer::{read_cntfrq_hz, read_cntpct};
 use taichu_arch::vgicv3::HardwareGicV3Lrs;
-use taichu_arch::{IrqId, PhysAddr, VcpuId};
 #[cfg(feature = "dual-os")]
 use taichu_arch::VmId;
+use taichu_arch::{IrqId, PhysAddr, VcpuId};
 use taichu_config::{validate_config, HyperConfigBlob};
 #[cfg(not(feature = "dual-os"))]
 use taichu_core::handle_sync_trap;
 #[cfg(feature = "dual-os")]
 use taichu_core::trap::handle_sync_trap_with_sgi;
 use taichu_core::{
-    handle_irq_trap, AuditEventKind, IrqSafeSpinLock, IrqTrapOutcome, LogLevel,
-    PartitionManager, PhysFrameAllocator, PriorityScheduler, TrapOutcome, GLOBAL_TELEMETRY,
+    handle_irq_trap, AuditEventKind, IrqSafeSpinLock, IrqTrapOutcome, LogLevel, PartitionManager,
+    PhysFrameAllocator, PriorityScheduler, TrapOutcome, GLOBAL_TELEMETRY,
 };
 
 const BOOT_H1CFG_LEN: usize = include_bytes!(concat!(env!("OUT_DIR"), "/boot.h1cfg")).len();
 
 #[link_section = ".taichu_boot_config"]
-static BOOT_H1CFG: [u8; BOOT_H1CFG_LEN] =
-    *include_bytes!(concat!(env!("OUT_DIR"), "/boot.h1cfg"));
+static BOOT_H1CFG: [u8; BOOT_H1CFG_LEN] = *include_bytes!(concat!(env!("OUT_DIR"), "/boot.h1cfg"));
 
 const FRAME_POOL_PA: u64 = 0x4200_0000;
 const FRAME_POOL_COUNT: usize = 4096; // 16 MiB of 4 KiB frames
@@ -272,7 +271,8 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
             vpl011.set_tx_hook(Some(console::guest_pl011_tx_hook));
         }
         let guest_entry_ipa = decoded_cfg.vms[0].os_images.kernel_entry_ipa;
-        let (entry_pa, attr) = dom0.stage2
+        let (entry_pa, attr) = dom0
+            .stage2
             .translate(taichu_arch::GuestPhysAddr::new(guest_entry_ipa), &alloc)
             .expect("guest entry IPA must be mapped");
         assert_eq!(attr, taichu_arch::mmu::Stage2Attr::GUEST_RAM_RWX);
@@ -436,7 +436,10 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
         let vm = &mut state.partitions.partitions[0];
         let vcpu = &vm.vcpus[0];
         install_guest_context(vcpu, &vm.stage2, &state.alloc);
-        #[cfg(all(feature = "qemu-ipa48", not(any(feature = "dual-os", feature = "rk3588"))))]
+        #[cfg(all(
+            feature = "qemu-ipa48",
+            not(any(feature = "dual-os", feature = "rk3588"))
+        ))]
         guest::verify_installed_walk(&mut vm.stage2, &mut state.alloc, vcpu.trap_frame.elr_el2);
         vcpu.trap_frame
     };
@@ -476,8 +479,13 @@ fn verify_board_isolation(
         for offset in (0..channel.size).step_by(PAGE_SIZE) {
             let address = channel.phys_addr + offset;
             for partition in &partitions.partitions {
-                let actual = partition.stage2.translate(GuestPhysAddr::new(address), alloc);
-                let peer = channel.peers.iter().any(|peer| peer.vm_name == partition.name);
+                let actual = partition
+                    .stage2
+                    .translate(GuestPhysAddr::new(address), alloc);
+                let peer = channel
+                    .peers
+                    .iter()
+                    .any(|peer| peer.vm_name == partition.name);
                 assert_eq!(
                     actual,
                     peer.then_some((PhysAddr::new(address), Stage2Attr::GUEST_SHARED_RW)),
@@ -502,7 +510,11 @@ fn verify_board_isolation(
                         );
                     }
                 }
-                kprintln!("[TAICHU-EL2] verified exclusive {} mapping to {}", device.name, vm.name);
+                kprintln!(
+                    "[TAICHU-EL2] verified exclusive {} mapping to {}",
+                    device.name,
+                    vm.name
+                );
             }
         }
     }
@@ -547,10 +559,20 @@ fn start_physical_cpu(cpu_id: usize) {
     taichu_arch::boot::wake_secondary_cpu(cpu_id, secondary_cpu_main);
     let entry = taichu_arch::boot::secondary_entry_addr().as_u64();
     // SAFETY: The entry lies in EL2 RAM and the target affinity comes from the platform.
-    let (status, _, _, _) =
-        unsafe { smc_call(0xC400_0003, platform::cpu_affinity(cpu_id), entry, cpu_id as u64) };
+    let (status, _, _, _) = unsafe {
+        smc_call(
+            0xC400_0003,
+            platform::cpu_affinity(cpu_id),
+            entry,
+            cpu_id as u64,
+        )
+    };
     if status as i32 != 0 && status as i32 != -4 {
-        kprintln!("[TAICHU-EL2] PSCI CPU_ON failed for pCPU {}: {}", cpu_id, status as i32);
+        kprintln!(
+            "[TAICHU-EL2] PSCI CPU_ON failed for pCPU {}: {}",
+            cpu_id,
+            status as i32
+        );
     }
 }
 
@@ -934,6 +956,21 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     }
 }
 
+// Convert delayed LR withdrawals and reroutes using the actual CPU pinning.
+#[cfg(feature = "dual-os")]
+fn deferred_irq_kicks(vm: &mut taichu_core::VmPartition) -> u32 {
+    let mut targets = vm.vgic.take_deferred_kicks();
+    let mut mask = 0;
+    while targets != 0 {
+        let idx = targets.trailing_zeros() as usize;
+        targets &= targets - 1;
+        if let Some(cpu) = vm.vcpus.get(idx).filter(|v| v.is_runnable()) {
+            mask |= 1 << cpu.pcpu_id;
+        }
+    }
+    mask
+}
+
 #[cfg(feature = "dual-os")]
 fn sync_vm_uart_irq(vm: &mut taichu_core::VmPartition, cur_vcpu_idx: usize) -> u32 {
     if let Some(target_vcpu) = vm.sync_uart_irq() {
@@ -980,7 +1017,9 @@ fn handle_uart_rx(cpu: usize, active: Option<(VmId, VcpuId)>) -> u32 {
                 if let Some(target_vcpu) = vm.sync_uart_irq() {
                     if active == Some((target_vm, target_vcpu)) {
                         let mut hw_lrs = hardware_lrs(cpu);
+                        vm.vgic.sync_from_lrs(target_vcpu, &mut hw_lrs);
                         vm.vgic.sync_to_lrs(target_vcpu, &mut hw_lrs);
+                        kick_mask |= deferred_irq_kicks(vm);
                     } else if let Some(v) = vm.vcpus.get(target_vcpu.as_usize()) {
                         if v.is_runnable() {
                             kick_mask |= 1u32 << v.pcpu_id;
@@ -1088,17 +1127,16 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                     state.metrics.irq_traps += 1;
                     let maint_irq = state.maint_irq;
                     let hyp_timer_irq = state.hyp_timer_irq;
-                    let vm = state.partitions.get_mut(vm_id).expect("active partition exists");
+                    let vm = state
+                        .partitions
+                        .get_mut(vm_id)
+                        .expect("active partition exists");
                     let mut hw_lrs = hardware_lrs(cpu);
 
-                    if irq == IrqId::new(0) {
-                        vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
-                        vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
-                    } else if irq == timer_irq::EL1_VIRT {
-                        vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
+                    vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
+                    if irq == timer_irq::EL1_VIRT {
                         if vm.vgic.is_enabled(vcpu_id, irq) {
                             vm.vgic.inject_irq(vcpu_id, irq, Some(irq));
-                            vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
                             deactivate_phys = false;
                         } else {
                             // Linux can arm CNTV before enabling its PPI on CPU_ON.
@@ -1109,10 +1147,8 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                             state.deferred_timer_ppis |= 1 << cpu;
                         }
                     } else if irq == maint_irq {
-                        vm.vgic.handle_maintenance_irq(vcpu_id, &mut hw_lrs);
                         kick_mask |= sync_vm_uart_irq(vm, vcpu_idx);
-                        vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
-                    } else {
+                    } else if irq != IrqId::new(0) {
                         let outcome = handle_irq_trap(
                             vm,
                             vcpu_idx,
@@ -1124,10 +1160,13 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                             &mut state.sched,
                         );
                         if matches!(outcome, IrqTrapOutcome::PassthroughInjected(_)) {
-                            vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
                             deactivate_phys = false;
                         }
                     }
+                    // SGI 0 is the refill kick. Other IRQs can also coincide
+                    // with a guest EOI and make a queued interrupt eligible.
+                    vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
+                    kick_mask |= deferred_irq_kicks(vm);
                 }
             }
 
@@ -1177,6 +1216,10 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             .partitions
             .get_mut(vm_id)
             .expect("active partition exists");
+        // A guest can acknowledge or EOI without trapping. Observe those
+        // transitions before exposing pending/active bits through GIC MMIO.
+        let mut hw_lrs = hardware_lrs(cpu);
+        vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
         let outcome = handle_sync_trap_with_sgi(
             vm,
             vcpu_idx,
@@ -1213,9 +1256,12 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                 }
             }
         }
-        let mut hw_lrs = hardware_lrs(cpu);
-        vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
-        vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
+        if matches!(outcome, TrapOutcome::VcpuOff) {
+            vm.vgic.retire_lrs(vcpu_id);
+        } else {
+            vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
+        }
+        kick_mask |= deferred_irq_kicks(vm);
 
         match outcome {
             TrapOutcome::Resume | TrapOutcome::AdvanceAndResume | TrapOutcome::Yield => {}

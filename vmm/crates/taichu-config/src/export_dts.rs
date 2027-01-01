@@ -43,7 +43,10 @@ fn escape_dts_str(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if c.is_control() => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
+                // Each dtc escape represents one byte, even for C1 controls.
+                for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    let _ = write!(out, "\\x{byte:02x}");
+                }
             }
             c => out.push(c),
         }
@@ -236,7 +239,6 @@ pub fn export_system_dts(cfg: &HyperSystemConfig) -> String {
 
     // /hyper-console
     let uart = &cfg.platform.uart;
-    let uart_spi = uart.irq.saturating_sub(GIC_SPI_BASE);
     let uart_compat = match uart.kind {
         UartKind::Pl011 => "\"hyper-console\", \"arm,pl011\", \"arm,primecell\"",
         UartKind::Dw8250 => "\"hyper-console\", \"snps,dw-apb-uart\"",
@@ -250,7 +252,10 @@ pub fn export_system_dts(cfg: &HyperSystemConfig) -> String {
         fmt_u64_cells(uart.base_addr),
         fmt_u64_cells(uart.size)
     );
-    let _ = writeln!(out, "\t\tinterrupts = <0 0x{uart_spi:x} 4>;");
+    // IRQ 0 selects polling. SPI index 0 is a real interrupt (INTID 32).
+    if let Some(uart_spi) = uart.irq.checked_sub(GIC_SPI_BASE) {
+        let _ = writeln!(out, "\t\tinterrupts = <0 0x{uart_spi:x} 4>;");
+    }
     let _ = writeln!(out, "\t\tclock-frequency = <{}>;", uart.clock_hz);
     let _ = writeln!(out, "\t\treg-shift = <{}>;", uart.reg_shift);
     let _ = writeln!(out, "\t}};\n");

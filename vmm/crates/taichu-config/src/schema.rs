@@ -8,6 +8,9 @@ use alloc::vec::Vec;
 /// Standard ARMv8-A 4 KiB page size used for alignment checks.
 pub const PAGE_SIZE_4K: u64 = 4096;
 
+/// Exclusive upper bound for Stage-2 input IPAs and mapped output PAs.
+pub(crate) const STAGE2_ADDRESS_LIMIT: u64 = 1 << 48;
+
 /// Maximum GICv3/v2 hardware interrupt ID supported by Taichu (`0..=1019` for SPI/PPI/SGI).
 pub const GIC_MAX_INTID: u32 = 1019;
 

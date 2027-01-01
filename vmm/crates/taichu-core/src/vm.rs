@@ -115,6 +115,16 @@ pub struct VmPartition {
 }
 
 impl VmPartition {
+    // VMID zero is reserved for the hypervisor Stage-2-off context.
+    fn runtime_id(config_id: u16) -> Result<VmId, VmError> {
+        config_id
+            .checked_add(1)
+            .map(VmId::new)
+            .ok_or(VmError::InvalidConfig(
+                "VM id u16::MAX overflows 1-based VMID",
+            ))
+    }
+
     /// Builds the CPU mappings and virtual devices of a [`VmPartition`].
     /// The caller must first validate the config and authorize physical resources
     /// for the platform. This routine does not configure DMA isolation.
@@ -124,13 +134,7 @@ impl VmPartition {
         alloc: &mut PhysFrameAllocator,
         boot_cntpct: u64,
     ) -> Result<Self, VmError> {
-        // Use 1-based VMID internally (`VmId(0)` is reserved for hypervisor Stage-2-off context).
-        if vm_cfg.id == u16::MAX {
-            return Err(VmError::InvalidConfig(
-                "VM id u16::MAX overflows 1-based VMID",
-            ));
-        }
-        let vmid = VmId::new(vm_cfg.id + 1);
+        let vmid = Self::runtime_id(vm_cfg.id)?;
 
         // Collect device IRQs and ACLs before allocating translation tables.
         let mut passthrough_irqs = Vec::new();
@@ -414,7 +418,7 @@ impl VmPartition {
             self.vgic.inject_irq(VcpuId::BSP, irq, None);
             Some(self.vgic.spi_target(irq))
         } else {
-            self.vgic.clear_pending(VcpuId::BSP, irq);
+            self.vgic.deassert_spi(irq);
             None
         }
     }
@@ -488,8 +492,14 @@ impl VmPartition {
             let rel = (addr - gicr_start) as usize;
             let target_vcpu = VcpuId::new((rel / gicr::STRIDE_V3) as u16);
             let reg_off = rel % gicr::STRIDE_V3;
-            self.vgic
-                .emulate_gicr_write_sized(target_vcpu, reg_off, size, val);
+            if self
+                .vgic
+                .emulate_gicr_write_and_notify(target_vcpu, reg_off, size, val)
+            {
+                if let Some(vcpu) = self.vcpus.get(target_vcpu.as_usize()) {
+                    on_target(vcpu);
+                }
+            }
             return true;
         }
         false
@@ -595,10 +605,12 @@ impl PartitionManager {
         sched: &mut PriorityScheduler,
         boot_cntpct: u64,
     ) -> Result<VmId, VmError> {
-        if self
-            .partitions
-            .iter()
-            .any(|vm| vm.id.as_u16().checked_sub(1) == Some(vm_cfg.id) || vm.name == vm_cfg.name)
+        let id = VmPartition::runtime_id(vm_cfg.id)?;
+        if sched.owns_vm(id)
+            || self
+                .partitions
+                .iter()
+                .any(|vm| vm.id == id || vm.name == vm_cfg.name)
         {
             return Err(VmError::InvalidConfig("VM id or name already in use"));
         }
@@ -608,7 +620,6 @@ impl PartitionManager {
             unsafe { vm.stage2.release(alloc) };
             return Err(VmError::Scheduler(error));
         }
-        let id = vm.id;
         self.partitions.push(vm);
         Ok(id)
     }

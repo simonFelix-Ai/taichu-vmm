@@ -120,7 +120,10 @@ pub fn set_focus(index: usize) {
     if index == 0 {
         crate::kprintln!("\n[TAICHU-MUX] Input focus -> VM0 (dom0-linux; Ctrl+] switches)");
     } else {
-        crate::kprintln!("\n[TAICHU-MUX] Input focus -> guest slot {} (Ctrl+] switches)", index + 1);
+        crate::kprintln!(
+            "\n[TAICHU-MUX] Input focus -> guest slot {} (Ctrl+] switches)",
+            index + 1
+        );
     }
 }
 

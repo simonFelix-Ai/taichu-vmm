@@ -47,6 +47,122 @@ fn smmu_description_and_stream_ids_do_not_authorize_assignment() {
 }
 
 #[test]
+fn smoke_entry_must_translate_to_a_complete_rwx_private_page() {
+    for (profile, mut cfg) in [
+        (KernelProfile::QemuSmoke, qemu_smoke_preset()),
+        (KernelProfile::Rk3588Smoke, atk_dlrk3588_preset()),
+    ] {
+        // EL2 installs the embedded guest through the IPA translation,
+        // independently of the staged kernel_load_pa and kernel_size.
+        let vm = &mut cfg.vms[0];
+        vm.one_to_one_map = false;
+        vm.memory[0].guest_ipa = 0x1_0000_0000;
+        let end = vm.memory[0].guest_end().unwrap();
+        vm.os_images.kernel_entry_ipa = end - 4096;
+        assert!(validate_config(&cfg).valid);
+        assert_eq!(profile.check_assignments(&cfg), Ok(()));
+
+        for entry in [end, end - 4, cfg.ivshmem_channels[0].phys_addr] {
+            let mut invalid = cfg.clone();
+            invalid.vms[0].os_images.kernel_entry_ipa = entry;
+            assert!(validate_config(&invalid).valid);
+            assert!(
+                profile.check_assignments(&invalid).is_err(),
+                "{profile:?} {entry:#x}"
+            );
+        }
+        for attr in [MemAttr::NormalWriteBack, MemAttr::NormalNonCacheable] {
+            let mut invalid = cfg.clone();
+            let region = &mut invalid.vms[0].memory[0];
+            region.attr = attr;
+            region.read_only = attr == MemAttr::NormalWriteBack;
+            assert!(validate_config(&invalid).valid);
+            assert!(
+                profile.check_assignments(&invalid).is_err(),
+                "{profile:?} {attr:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn smoke_guest_can_probe_its_uart_pci_function_and_first_doorbell() {
+    for (profile, cfg) in [
+        (KernelProfile::QemuSmoke, qemu_smoke_preset()),
+        (KernelProfile::Rk3588Smoke, atk_dlrk3588_preset()),
+    ] {
+        let reject = |bad: &taichu_config::HyperSystemConfig| {
+            assert!(validate_config(bad).valid);
+            assert!(profile.check_assignments(bad).is_err());
+        };
+        let mut bad = cfg.clone();
+        bad.vms[0].virtual_pl011 = false;
+        reject(&bad);
+        let mut bad = cfg.clone();
+        bad.vms[0].vcpu_affinity.swap(0, 1);
+        reject(&bad);
+        let mut bad = cfg.clone();
+        bad.ivshmem_channels[0].peers.swap(0, 1);
+        reject(&bad);
+        let mut bad = cfg.clone();
+        bad.platform.uart.base_addr += 4096;
+        reject(&bad);
+        let mut bad = cfg.clone();
+        bad.ivshmem_channels[0].peers.pop();
+        reject(&bad);
+        bad.ivshmem_channels.clear();
+        reject(&bad);
+        let mut bad = cfg.clone();
+        bad.ivshmem_channels[0].peers[0].bdf = "00:03.0".into();
+        reject(&bad);
+        // The probe is an absolute ECAM read, independent of the BDF spelling.
+        bad.ivshmem_channels[0].peers[0].bdf = "0x10".into();
+        assert_eq!(profile.check_assignments(&bad), Ok(()));
+    }
+}
+
+#[test]
+fn dual_os_reserves_both_runtime_slots_even_before_cpu3_has_a_guest() {
+    let mut cfg = qemu_dual_os_preset();
+    let policy = KernelProfile::DualOs;
+    cfg.platform
+        .ram_regions
+        .push(MemoryRegion::mmio("io", 0x79ff_f000, 4096));
+    assert!(policy.check_assignments(&cfg).is_err());
+    cfg.platform.ram_regions.pop();
+    cfg.platform.cpu_count = 3;
+    cfg.platform.cpu_mpidrs.truncate(3);
+    assert!(validate_config(&cfg).valid);
+    assert!(policy.check_assignments(&cfg).is_err());
+    let mut cfg = qemu_dual_os_preset();
+    cfg.platform.ram_regions[0].size = 0x3600_0000;
+    assert!(validate_config(&cfg).valid);
+    assert!(policy.check_assignments(&cfg).is_err());
+    cfg.platform
+        .ram_regions
+        .push(MemoryRegion::ram("slot3", 0x7600_0000, 0x0400_0000));
+    assert_eq!(policy.check_assignments(&cfg), Ok(()));
+    cfg.platform.ram_regions[1].read_only = true;
+    assert!(policy.check_assignments(&cfg).is_err());
+    cfg.platform.ram_regions[1].read_only = false;
+    cfg.hypervisor_reserved_ram
+        .push(MemoryRegion::ram("EL2", 0x79ff_f000, 4096));
+    assert!(validate_config(&cfg).valid);
+    assert!(policy.check_assignments(&cfg).is_err());
+}
+
+#[test]
+fn writable_memory_cannot_be_allocated_in_a_read_only_platform_bank() {
+    let mut cfg = qemu_smoke_preset();
+    cfg.platform.ram_regions[0].read_only = true;
+    assert!(KernelProfile::QemuSmoke.check_assignments(&cfg).is_err());
+    cfg.vms[0].memory[0].host_pa = 0x4010_0000;
+    let report = taichu_config::auto_fix_config(&mut cfg);
+    assert!(!report.validation_after.valid, "{report:?}");
+    assert_eq!(cfg.vms[0].memory[0].host_pa, 0x4010_0000);
+}
+
+#[test]
 fn physical_windows_are_checked_independently_of_declared_ram() {
     let policy = KernelProfile::DualOs;
     let cfg = qemu_dual_os_preset();

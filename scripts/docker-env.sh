@@ -327,6 +327,8 @@ cmd_test() {
     run_in_sdk "${offline}" /bin/bash -c '
         set -euo pipefail
         cargo fmt --all -- --check
+        # The bare-metal kernel is deliberately excluded from the host workspace.
+        cargo fmt --manifest-path vmm/crates/taichu-kernel/Cargo.toml -- --check
         cargo test --locked --workspace --offline
         cargo clippy --locked --workspace --all-targets --offline -- -D warnings
         cargo check --locked --manifest-path vmm/crates/taichu-config/Cargo.toml --no-default-features --offline

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::schema::{
     parse_bdf, Diagnostic, GicVersion, HyperSystemConfig, IvshmemChannelConfig, MemoryRegion,
     Severity, SysRegAcl, ValidationReport, VirtioDeviceConfig, GIC_MAX_INTID, GIC_PPI_BASE,
-    GIC_SPI_BASE, PAGE_SIZE_4K,
+    GIC_SPI_BASE, PAGE_SIZE_4K, STAGE2_ADDRESS_LIMIT,
 };
 
 #[derive(Clone, Copy)]
@@ -224,15 +224,63 @@ pub fn validate_config(cfg: &HyperSystemConfig) -> ValidationReport {
     validate_default_sys_reg_acls(cfg, &mut diags);
     let vm_names = validate_vm_identities_and_cpus(cfg, &mut diags);
     validate_physical_and_guest_memory(cfg, &mut diags);
-    validate_passthrough_mmio(cfg, &mut diags);
     validate_irqs(cfg, &mut diags);
     validate_virtual_irqs(cfg, &mut diags);
     validate_ivshmem_and_bdfs(cfg, &vm_names, &mut diags);
+    // The host launcher opens each block image for writing. EL2 itself does
+    // not interpret host paths and has no filesystem.
+    #[cfg(feature = "std")]
+    if cfg.board_name == "qemu-virt" {
+        validate_qemu_disks(cfg, &mut diags);
+    }
 
     let valid = !diags.iter().any(|d| d.severity == Severity::Error);
     ValidationReport {
         valid,
         diagnostics: diags,
+    }
+}
+
+#[cfg(feature = "std")]
+fn validate_qemu_disks(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>) {
+    use alloc::collections::btree_map::Entry;
+
+    let mut disks = BTreeMap::new();
+    for (vm_index, vm) in cfg.vms.iter().enumerate() {
+        for (index, dev) in vm.virtio_devices.iter().enumerate() {
+            if dev.kind != crate::VirtioDeviceKind::Blk {
+                continue;
+            }
+            let field = || format!("vms[{vm_index}].virtio_devices[{index}].backend_path");
+            // Resolve only lexical aliases. The bundle can run on another host.
+            let Some(key) = crate::export_qemu::disk_key(&dev.backend_path) else {
+                push_err(
+                    diags,
+                    "QEMU_DISK_PATH_INVALID",
+                    field(),
+                    "Missing or invalid QEMU block image path",
+                    "Specify a raw disk image path.",
+                );
+                continue;
+            };
+            match disks.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert((vm_index, index));
+                }
+                Entry::Occupied(slot) => {
+                    let (owner, disk) = slot.get();
+                    push_err(
+                        diags,
+                        "QEMU_DISK_CONFLICT",
+                        field(),
+                        format!(
+                            "Writable disk already used by vms[{owner}].virtio_devices[{disk}]"
+                        ),
+                        "Use a separate raw disk image for each QEMU block device.",
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -270,6 +318,24 @@ fn push_warn(
         message: message.into(),
         suggestion: suggestion.into(),
     });
+}
+
+#[inline]
+fn check_stage2_pa(diags: &mut Vec<Diagnostic>, owner: SpanRef, start: u64, end: u64) {
+    if end <= STAGE2_ADDRESS_LIMIT {
+        return;
+    }
+    let path = match owner {
+        SpanRef::Ivshmem(_) => owner.path(),
+        _ => format!("{}.host_pa", owner.path()),
+    };
+    push_err(
+        diags,
+        "PA_OUT_OF_RANGE",
+        path,
+        format!("Physical range [0x{start:x}, 0x{end:x}) exceeds the 48-bit Stage-2 output address limit"),
+        "Check the board memory map. The entire mapped physical range must fit below 2^48.",
+    );
 }
 
 #[inline(always)]
@@ -314,6 +380,9 @@ fn check_region_alignment(
             return None;
         }
     };
+    if matches!(owner, SpanRef::VmRam(..) | SpanRef::VmMmio(..)) {
+        check_stage2_pa(diags, owner, region.host_pa, pa_end);
+    }
     if region.guest_end().is_none() {
         push_err(
             diags,
@@ -332,9 +401,6 @@ fn check_span_overlaps(
     cfg: &HyperSystemConfig,
     diags: &mut Vec<Diagnostic>,
     spans: &mut [CompactSpan],
-    code: &str,
-    kind: &str,
-    suggestion: &str,
     ipa_mode: bool,
 ) {
     if spans.len() < 2 {
@@ -364,14 +430,36 @@ fn check_span_overlaps(
             } else {
                 (a.owner.owner_label(cfg), b.owner.owner_label(cfg))
             };
+            let (code, kind, suggestion, path) = match (ipa_mode, a.owner, b.owner) {
+                (true, _, _) => (
+                    "IPA_OVERLAP",
+                    "Guest IPA",
+                    "Keep guest RAM, passthrough MMIO, shared memory and virtual device windows disjoint.",
+                    if matches!(b.owner, SpanRef::VmFixed(..)) { a.owner.path() } else { b.owner.path() },
+                ),
+                (false, SpanRef::VmMmio(..), SpanRef::VmMmio(..)) => (
+                    "MMIO_OVERLAP",
+                    "Passthrough MMIO",
+                    "Ensure each hardware MMIO range is assigned exclusively to at most one VM.",
+                    b.owner.path(),
+                ),
+                (false, mmio @ SpanRef::VmMmio(..), _) | (false, _, mmio @ SpanRef::VmMmio(..)) => (
+                    "MMIO_RAM_OVERLAP",
+                    "Passthrough MMIO and physical memory",
+                    "Check the device address against the board memory map and keep its MMIO separate from RAM.",
+                    format!("{}.host_pa", mmio.path()),
+                ),
+                _ => (
+                    "PA_OVERLAP",
+                    "Physical memory",
+                    "Partition host_pa ranges disjointly across hypervisor reserved RAM, VMs, and IVSHMEM.",
+                    b.owner.path(),
+                ),
+            };
             push_err(
                 diags,
                 code,
-                if matches!(b.owner, SpanRef::VmFixed(..)) {
-                    a.owner.path()
-                } else {
-                    b.owner.path()
-                },
+                path,
                 format!(
                     "{kind} overlap between {a_lbl} [0x{:x}..0x{:x}) and {b_lbl} [0x{:x}..0x{:x})",
                     a.start, a.end, b.start, b.end
@@ -973,9 +1061,12 @@ fn validate_physical_and_guest_memory(cfg: &HyperSystemConfig, diags: &mut Vec<D
         check_vm_ipa_overlaps(cfg, vm_idx, diags);
     }
 
-    for ch in &cfg.ivshmem_channels {
+    for (ch_idx, ch) in cfg.ivshmem_channels.iter().enumerate() {
         if ch.phys_addr != 0 && ch.size > 0 {
             if let Some(end) = ch.phys_addr.checked_add(ch.size) {
+                if !ch.peers.is_empty() {
+                    check_stage2_pa(diags, SpanRef::Ivshmem(ch_idx as u32), ch.phys_addr, end);
+                }
                 if ch.phys_addr < pa_prev_end {
                     pa_needs_full = true;
                 }
@@ -984,8 +1075,23 @@ fn validate_physical_and_guest_memory(cfg: &HyperSystemConfig, diags: &mut Vec<D
         }
     }
 
+    // Stage-2 maps passthrough MMIO into the same physical address space as
+    // private RAM, reserved memory and explicit IVSHMEM backing.
+    let mut mmio_count = 0;
+    for (vm_idx, vm) in cfg.vms.iter().enumerate() {
+        for (dev_idx, dev) in vm.passthrough_devices.iter().enumerate() {
+            for (mmio_idx, reg) in dev.mmio_regions.iter().enumerate() {
+                let owner = SpanRef::VmMmio(vm_idx as u32, dev_idx as u32, mmio_idx as u32);
+                if let Some((start, end)) = check_region_alignment(diags, reg, owner, "MMIO") {
+                    pa_needs_full |= start < pa_prev_end;
+                    pa_prev_end = end;
+                    mmio_count += 1;
+                }
+            }
+        }
+    }
     if pa_needs_full {
-        check_pa_overlaps_slow(cfg, diags);
+        check_pa_overlaps_slow(cfg, diags, mmio_count);
     }
 }
 
@@ -1086,25 +1192,36 @@ fn check_vm_ipa_overlaps(cfg: &HyperSystemConfig, vm_idx: usize, diags: &mut Vec
             );
         }
     }
+    // Even an isolated trap must fit the Stage-2 walk selected by VmPartition.
+    for span in ipa_spans.as_slice() {
+        if span.end > STAGE2_ADDRESS_LIMIT {
+            push_err(
+                diags,
+                "IPA_OUT_OF_RANGE",
+                span.owner.path(),
+                format!(
+                    "VM '{}' {} IPA [0x{:x}, 0x{:x}) exceeds the 48-bit Stage-2 limit",
+                    vm.name,
+                    span.owner.ipa_label(cfg),
+                    span.start,
+                    span.end
+                ),
+                "Keep the entire guest window below 2^48, including alignment padding.",
+            );
+        }
+    }
     if ipa_spans.as_slice().len() <= 16 && disjoint_runs(ipa_spans.as_slice()) {
         return;
     }
-    check_span_overlaps(
-        cfg,
-        diags,
-        ipa_spans.as_mut_slice(),
-        "IPA_OVERLAP",
-        "Guest IPA",
-        "Keep guest RAM, passthrough MMIO, shared memory and virtual device windows disjoint.",
-        true,
-    );
+    check_span_overlaps(cfg, diags, ipa_spans.as_mut_slice(), true);
 }
 
 #[cold]
 #[inline(never)]
-fn check_pa_overlaps_slow(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>) {
+fn check_pa_overlaps_slow(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>, mmio_count: usize) {
     let est_pa = cfg.hypervisor_reserved_ram.len()
         + cfg.vms.iter().map(|v| v.memory.len()).sum::<usize>()
+        + mmio_count
         + cfg.ivshmem_channels.len();
     let mut pa_spans = Vec::with_capacity(est_pa);
 
@@ -1144,52 +1261,12 @@ fn check_pa_overlaps_slow(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>) 
         }
     }
 
-    check_span_overlaps(
-        cfg,
-        diags,
-        &mut pa_spans,
-        "PA_OVERLAP",
-        "Physical memory",
-        "Partition host_pa ranges disjointly across hypervisor reserved RAM, VMs, and IVSHMEM.",
-        false,
-    );
-}
-
-fn validate_passthrough_mmio(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>) {
-    let mut prev_end = 0u64;
-    let mut needs_full = false;
-    let mut valid_count = 0usize;
-
-    for (vm_idx, vm) in cfg.vms.iter().enumerate() {
-        for (dev_idx, dev) in vm.passthrough_devices.iter().enumerate() {
-            for (mmio_idx, reg) in dev.mmio_regions.iter().enumerate() {
-                let owner = SpanRef::VmMmio(vm_idx as u32, dev_idx as u32, mmio_idx as u32);
-                if let Some((start, end)) = check_region_alignment(diags, reg, owner, "MMIO") {
-                    if start < prev_end {
-                        needs_full = true;
-                    }
-                    prev_end = end;
-                    valid_count += 1;
-                }
-            }
-        }
-    }
-
-    if needs_full && valid_count >= 2 {
-        check_mmio_overlaps_slow(cfg, diags, valid_count);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn check_mmio_overlaps_slow(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>, cap: usize) {
-    let mut mmio_spans = Vec::with_capacity(cap);
     for (vm_idx, vm) in cfg.vms.iter().enumerate() {
         for (dev_idx, dev) in vm.passthrough_devices.iter().enumerate() {
             for (mmio_idx, reg) in dev.mmio_regions.iter().enumerate() {
                 if reg.size > 0 {
                     if let (Some(end), Some(_)) = (reg.host_end(), reg.guest_end()) {
-                        mmio_spans.push(CompactSpan {
+                        pa_spans.push(CompactSpan {
                             start: reg.host_pa,
                             end,
                             owner: SpanRef::VmMmio(vm_idx as u32, dev_idx as u32, mmio_idx as u32),
@@ -1200,15 +1277,7 @@ fn check_mmio_overlaps_slow(cfg: &HyperSystemConfig, diags: &mut Vec<Diagnostic>
         }
     }
 
-    check_span_overlaps(
-        cfg,
-        diags,
-        &mut mmio_spans,
-        "MMIO_OVERLAP",
-        "Passthrough MMIO",
-        "Ensure each hardware MMIO range is assigned exclusively to at most one VM.",
-        false,
-    );
+    check_span_overlaps(cfg, diags, &mut pa_spans, false);
 }
 
 #[derive(Clone, Copy)]

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only OR LicenseRef-Hyper1-Commercial
 // Copyright (c) 2026 Hyper-1 Project Contributors
 
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::error::ConfigError;
 use crate::schema::{
@@ -25,8 +25,8 @@ pub const H1CFG_HEADER_LEN: usize = 16;
 /// Flag indicating native compact little-endian binary payload.
 pub const H1CFG_FLAG_COMPACT_BIN: u16 = 0x0002;
 
-/// Upper bound on upfront allocation per decoded `Vec` so untrusted/corrupted `.h1cfg`
-/// length prefixes cannot trigger OOM panics in bare-metal EL2 `#![no_std]`.
+/// Limit upfront allocation for variable-size records until their contents
+/// are parsed. Fixed-width lists are checked against the full input first.
 const MAX_PREALLOC_BYTES: usize = 16 * 1024;
 
 /// Minimum wire byte length of a serialized `VmConfig` (all strings/vecs empty).
@@ -56,22 +56,40 @@ pub struct HyperConfigBlob {
     pub payload: Vec<u8>,
 }
 
+// The EL2 heap is fixed. Diagnostics must also be fallible when earlier
+// fields have consumed nearly all available memory.
 #[cold]
-#[inline(never)]
+fn serialization_error(args: fmt::Arguments<'_>) -> ConfigError {
+    struct Message(String);
+    impl fmt::Write for Message {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.try_reserve(s.len()).map_err(|_| fmt::Error)?;
+            self.0.push_str(s);
+            Ok(())
+        }
+    }
+    let mut message = Message(String::new());
+    match fmt::write(&mut message, args) {
+        Ok(()) => ConfigError::Serialization(message.0),
+        Err(_) => ConfigError::AllocationFailed,
+    }
+}
+
+#[cold]
 fn err_ser(msg: &'static str) -> ConfigError {
-    ConfigError::Serialization(msg.to_string())
+    serialization_error(format_args!("{msg}"))
 }
 
 #[cold]
 #[inline(never)]
 fn err_invalid_tag(kind: &'static str, tag: u8) -> ConfigError {
-    ConfigError::Serialization(format!("invalid {kind} {tag}"))
+    serialization_error(format_args!("invalid {kind} {tag}"))
 }
 
 #[cold]
 #[inline(never)]
 fn err_unsupported_flags(flags: u16) -> ConfigError {
-    ConfigError::Serialization(format!(
+    serialization_error(format_args!(
         "unsupported .h1cfg payload flags: 0x{flags:04x} (expected 0x{H1CFG_FLAG_COMPACT_BIN:04x})"
     ))
 }
@@ -104,7 +122,8 @@ impl HyperConfigBlob {
         })
     }
 
-    /// Verifies header bounds and CRC32 checksum, returning the zero-copy payload slice.
+    /// Verifies header bounds, CRC32 and the supported payload format before
+    /// returning the zero-copy slice. Use [`Self::parse_header`] for inspection.
     #[inline]
     pub fn verify_and_extract(bytes: &[u8]) -> Result<(HyperConfigBlobHeader, &[u8]), ConfigError> {
         let header = Self::parse_header(bytes)?;
@@ -123,6 +142,9 @@ impl HyperConfigBlob {
                 expected: header.crc32,
                 actual: actual_crc,
             });
+        }
+        if header.flags != H1CFG_FLAG_COMPACT_BIN {
+            return Err(err_unsupported_flags(header.flags));
         }
         Ok((header, payload))
     }
@@ -166,10 +188,7 @@ impl HyperConfigBlob {
     /// Verifies CRC32 and decodes a compact binary `.h1cfg` (`0x0002`) blob in `#![no_std]`.
     #[inline]
     pub fn decode(bytes: &[u8]) -> Result<HyperSystemConfig, ConfigError> {
-        let (header, payload) = Self::verify_and_extract(bytes)?;
-        if header.flags != H1CFG_FLAG_COMPACT_BIN {
-            return Err(err_unsupported_flags(header.flags));
-        }
+        let (_, payload) = Self::verify_and_extract(bytes)?;
         let mut reader = BinReader::new(payload);
         let cfg = read_system_config(&mut reader)?;
         if !reader.is_eof() {
@@ -376,6 +395,13 @@ struct BinReader<'a> {
     rem: &'a [u8],
 }
 
+fn decoded_vec<T>(capacity: usize) -> Result<Vec<T>, ConfigError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| ConfigError::AllocationFailed)?;
+    Ok(out)
+}
+
 impl<'a> BinReader<'a> {
     #[inline(always)]
     fn new(buf: &'a [u8]) -> Self {
@@ -474,7 +500,11 @@ impl<'a> BinReader<'a> {
         }
         let bytes = self.take(len)?;
         let s = core::str::from_utf8(bytes).map_err(|_| err_ser("invalid UTF-8 string"))?;
-        Ok(String::from(s))
+        let mut out = String::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| ConfigError::AllocationFailed)?;
+        out.push_str(s);
+        Ok(out)
     }
 
     #[inline]
@@ -512,7 +542,7 @@ impl<'a> BinReader<'a> {
         }
         let byte_len = count.checked_mul(4).ok_or(ConfigError::TruncatedBlob)?;
         let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
+        let mut out = decoded_vec(count)?;
         for chunk in raw.chunks_exact(4) {
             out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
@@ -527,7 +557,7 @@ impl<'a> BinReader<'a> {
         }
         let byte_len = count.checked_mul(8).ok_or(ConfigError::TruncatedBlob)?;
         let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
+        let mut out = decoded_vec(count)?;
         for chunk in raw.chunks_exact(8) {
             out.push(u64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
@@ -553,8 +583,13 @@ impl<'a> BinReader<'a> {
             return Err(ConfigError::TruncatedBlob);
         }
         let max_initial = (MAX_PREALLOC_BYTES / core::mem::size_of::<T>().max(1)).max(1);
-        let mut out = Vec::with_capacity(count.min(max_initial));
+        let mut out = decoded_vec(count.min(max_initial))?;
         for _ in 0..count {
+            if out.len() == out.capacity() {
+                let additional = out.len().min(count - out.len());
+                out.try_reserve_exact(additional)
+                    .map_err(|_| ConfigError::AllocationFailed)?;
+            }
             out.push(f(self)?);
         }
         Ok(out)
@@ -1059,6 +1094,40 @@ mod tests {
         let blob = encode_h1cfg(&cfg).expect("encode default");
         let decoded = decode_h1cfg(&blob).expect("decode default");
         assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn extraction_and_decode_agree_on_supported_formats() {
+        let cfg = HyperSystemConfig::default();
+        let encoded = encode_h1cfg(&cfg).unwrap();
+        let (_, payload) = HyperConfigBlob::verify_and_extract(&encoded).unwrap();
+        for flags in [0, 1, 3, 0x8002, 0xffff] {
+            let blob = wrap_payload(flags, payload);
+            assert_eq!(HyperConfigBlob::parse_header(&blob).unwrap().flags, flags);
+            let err = HyperConfigBlob::verify_and_extract(&blob).unwrap_err();
+            assert_eq!(err, err_unsupported_flags(flags));
+            assert_eq!(decode_h1cfg(&blob), Err(err));
+        }
+    }
+
+    #[test]
+    fn no_std_decode_grows_past_initial_capacity_and_rejects_impossible_allocations() {
+        assert_eq!(
+            decoded_vec::<u64>(usize::MAX),
+            Err(ConfigError::AllocationFailed)
+        );
+        let count = MAX_PREALLOC_BYTES / core::mem::size_of::<MemoryRegion>() * 2 + 1;
+        let mut cfg = HyperSystemConfig::default();
+        cfg.platform.ram_regions = (0..count)
+            .map(|i| MemoryRegion::ram("内存", i as u64 * 4096, 4096))
+            .collect();
+        cfg.platform.cpu_mpidrs = vec![0, u64::MAX];
+        cfg.vms.push(VmConfig {
+            extra_irqs: vec![u32::MAX; 128],
+            ..VmConfig::default()
+        });
+        let blob = encode_h1cfg(&cfg).unwrap();
+        assert_eq!(decode_h1cfg(&blob).unwrap(), cfg);
     }
 
     #[test]

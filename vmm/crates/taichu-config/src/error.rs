@@ -20,6 +20,8 @@ pub enum ConfigError {
     TruncatedBlob,
     /// Binary `.h1cfg` CRC32 verification failed.
     CrcMismatch { expected: u32, actual: u32 },
+    /// Not enough memory to decode the payload or construct a diagnostic.
+    AllocationFailed,
     /// Payload binary serialization or deserialization failed.
     Serialization(alloc::string::String),
     /// External `dtc` invocation or I/O failed (only under `std`).
@@ -41,6 +43,7 @@ impl fmt::Display for ConfigError {
                     "CRC32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
                 )
             }
+            ConfigError::AllocationFailed => write!(f, "insufficient memory to decode .h1cfg"),
             ConfigError::Serialization(msg) => write!(f, "serialization error: {msg}"),
             ConfigError::DtcFailed(msg) => write!(f, "dtc compilation failed: {msg}"),
         }

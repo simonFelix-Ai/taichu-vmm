@@ -134,6 +134,7 @@ fn guest_spi_conflicts_include_implicit_virtio_and_only_local_routing() {
     let path = "vms[0].virtio_devices[0].irq";
     cfg.vms[0].virtio_devices[0].irq = None;
     cfg.vms[1].virtio_devices = cfg.vms[0].virtio_devices.clone();
+    cfg.vms[1].virtio_devices[0].backend_path = "vm1.img".into();
     cfg.vms[1].extra_irqs.push(76);
     cfg.vms[0].virtio_devices[1].irq = Some(76);
     assert_stable(&mut cfg); // Guests may reuse interrupts, including another VM's physical SPI.

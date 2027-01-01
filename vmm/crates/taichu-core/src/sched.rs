@@ -335,6 +335,12 @@ impl PriorityScheduler {
         Ok(())
     }
 
+    /// Partition teardown removes every entry and fault marker for a VMID.
+    /// A new partition must have exclusive ownership before registering any vCPU.
+    pub(crate) fn owns_vm(&self, vm_id: VmId) -> bool {
+        self.is_vm_faulted(vm_id) || self.entries.iter().any(|entry| entry.key.vm_id == vm_id)
+    }
+
     /// Removes a quiesced VM from the run queues and releases its scheduler slots.
     pub(crate) fn unregister_vm(&mut self, vm_id: VmId) {
         for idx in (0..self.entries.len()).rev() {

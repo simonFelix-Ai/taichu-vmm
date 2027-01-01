@@ -153,6 +153,88 @@ fn stage2_walk_covers_traps_without_installing_mappings() {
     assert_eq!(alloc.used_frames(), used);
 }
 
+#[cfg(feature = "std")]
+mod stage2_limits {
+    use super::*;
+    use taichu_config::{
+        auto_fix_config, qemu_dual_os_preset, validate_config, PassthroughDevice, PAGE_SIZE_4K,
+    };
+
+    const LIMIT: u64 = 1 << 48;
+
+    fn assert_overflow(cfg: &HyperSystemConfig, alloc: &mut PhysFrameAllocator, code: &str) {
+        let used = alloc.used_frames();
+        assert!(matches!(
+            VmPartition::create_from_config(&cfg.vms[0], cfg, alloc, 0),
+            Err(VmError::Mmu(MmuError::AddressOverflow))
+        ));
+        assert_eq!(alloc.used_frames(), used);
+        let report = validate_config(cfg);
+        assert!(
+            !report.valid && report.diagnostics.iter().any(|d| d.code == code),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn ipa_repair_preserves_the_last_stage2_page() {
+        let mut cfg = qemu_dual_os_preset();
+        let vm = &mut cfg.vms[0];
+        vm.one_to_one_map = false;
+        let mut last = MemoryRegion::ram("last", 0x4c00_0000, PAGE_SIZE_4K);
+        last.guest_ipa = LIMIT - PAGE_SIZE_4K;
+        let mut high = MemoryRegion::ram("high", 0x4c00_1000, PAGE_SIZE_4K);
+        high.guest_ipa = LIMIT;
+        vm.memory.extend([last, high]);
+
+        let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 64).unwrap();
+        assert_overflow(&cfg, &mut alloc, "IPA_OUT_OF_RANGE");
+        let fix = auto_fix_config(&mut cfg);
+        assert!(fix.validation_after.valid, "{fix:?}");
+
+        let vm = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+        let relocated = cfg.vms[0].memory.last().unwrap().guest_ipa;
+        let translate = |ipa| {
+            vm.stage2
+                .translate(GuestPhysAddr::new(ipa), &alloc)
+                .unwrap()
+                .0
+        };
+        assert_eq!(translate(LIMIT - 1), PhysAddr::new(0x4c00_0fff));
+        assert_eq!(translate(relocated), PhysAddr::new(0x4c00_1000));
+    }
+
+    #[test]
+    fn pa_overflow_must_not_retarget_a_passthrough_device() {
+        let mut cfg = qemu_dual_os_preset();
+        let vm = &mut cfg.vms[0];
+        vm.one_to_one_map = false;
+        let mut mmio = MemoryRegion::mmio("regs", 0x0f00_0000, PAGE_SIZE_4K);
+        mmio.host_pa = LIMIT;
+        vm.passthrough_devices.push(PassthroughDevice {
+            name: "pcie".into(),
+            compatible: "vendor,pcie".into(),
+            mmio_regions: vec![mmio],
+            irqs: vec![],
+            sys_reg_acls: vec![],
+        });
+
+        let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 64).unwrap();
+        assert_overflow(&cfg, &mut alloc, "PA_OUT_OF_RANGE");
+        let fix = auto_fix_config(&mut cfg);
+        assert!(!fix.validation_after.valid, "{fix:?}");
+        let regs = &mut cfg.vms[0].passthrough_devices[0].mmio_regions[0];
+        assert_eq!(regs.host_pa, LIMIT);
+
+        regs.host_pa = LIMIT - PAGE_SIZE_4K;
+        assert!(validate_config(&cfg).valid);
+        let vm = VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0).unwrap();
+        let ipa = GuestPhysAddr::new(0x0f00_0fff);
+        let (pa, _) = vm.stage2.translate(ipa, &alloc).unwrap();
+        assert_eq!(pa, PhysAddr::new(LIMIT - 1));
+    }
+}
+
 #[test]
 fn ivshmem_requires_a_reachable_ecam_page_per_peer() {
     let mut cfg = test_qemu_config();
@@ -396,6 +478,56 @@ fn masked_ivshmem_vectors_remain_pending_until_cleared_or_unmasked() {
         .unwrap();
     assert_eq!(mgr.route_ivshmem_doorbells(), 0);
     assert_eq!(mgr.partitions[1].vdev_bus.dispatch_read(status, 4), Ok(2));
+}
+
+#[test]
+fn failed_partition_batch_preserves_existing_scheduler_ownership() {
+    let mut cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    let mut sched = PriorityScheduler::new(4);
+    // A different owner has only a secondary vCPU registered under VMID 1.
+    // The incoming partition would register IDs 0 and 1, never this exact key.
+    let owner = VcpuKey::new(VmId::new(1), VcpuId::new(17));
+    sched
+        .register_vcpu(
+            owner.vm_id,
+            owner.vcpu_id,
+            0,
+            3,
+            SchedPolicy::StaticPriority,
+            1,
+            VcpuState::Ready,
+        )
+        .unwrap();
+    sched.schedule_next(0);
+    cfg.vms[1].vcpu_affinity[0] = 4;
+    assert!(PartitionManager::create_all_from_config(&cfg, &mut alloc, &mut sched, 0).is_err());
+    assert_eq!(sched.current_vcpu(0), Some(owner));
+    assert_eq!(sched.vcpu_state(owner), Some(VcpuState::Running));
+    assert_eq!(
+        sched.vcpu_state(VcpuKey::new(owner.vm_id, VcpuId::BSP)),
+        None
+    );
+    assert_eq!(alloc.used_frames(), 0);
+
+    // Reverse the order so the batch must roll back its own successful registration.
+    cfg.vms[1].vcpu_affinity[0] = 2;
+    cfg.vms.swap(0, 1);
+    assert!(PartitionManager::create_all_from_config(&cfg, &mut alloc, &mut sched, 0).is_err());
+    assert_eq!(sched.current_vcpu(0), Some(owner));
+    let other = VmId::new(2);
+    assert_eq!(sched.vcpu_state(VcpuKey::new(other, VcpuId::BSP)), None);
+    assert_eq!(alloc.used_frames(), 0);
+
+    // Fault containment still owns its VMID even if it has no vCPU entries.
+    sched.fault_contain_vm(other, FaultReason::DataAbort);
+    let mut mgr = PartitionManager::new();
+    assert!(mgr
+        .add_from_config(&cfg.vms[0], &cfg, &mut alloc, &mut sched, 0)
+        .is_err());
+    assert!(sched.is_vm_faulted(other));
+    assert_eq!(alloc.used_frames(), 0);
+    assert!(mgr.partitions.is_empty());
 }
 
 #[test]

@@ -4,8 +4,57 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use core::fmt::Write;
+use std::path::{Component, Path, PathBuf};
 
 use crate::schema::{GicVersion, HyperSystemConfig, VirtioDeviceKind};
+
+/// QEMU's local file driver consumes one leading "file:". An explicit
+/// "./file:name" instead names a file containing a literal colon.
+pub fn disk_path(backend: &str) -> &str {
+    backend.strip_prefix("file:").unwrap_or(backend)
+}
+
+/// Lexical image identity for a portable configuration. Keep leading parents
+/// on relative paths. The launch host must also compare actual files.
+pub fn disk_key(backend: &str) -> Option<PathBuf> {
+    // QEMU parses json: as a block graph. Its backing files cannot be
+    // compared as a single path. Use ./json:name for a literal filename.
+    if backend.starts_with("json:") {
+        return None;
+    }
+    let raw = disk_path(backend);
+    if raw.contains('\0') || matches!(raw.rsplit('/').next()?, "" | "." | "..") {
+        return None;
+    }
+    let mut key = PathBuf::new();
+    for part in Path::new(raw).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if key.file_name().is_some() => {
+                key.pop();
+            }
+            Component::ParentDir if key.has_root() => {}
+            other => key.push(other),
+        }
+    }
+    Some(key)
+}
+
+/// Loader inputs in Linux kernel, DTB, initramfs and FreeRTOS order.
+pub const DUAL_GUEST_FILES: [&str; 4] = [
+    "guest-images/Image",
+    "guest-images/linux-guest-auto.dtb",
+    "guest-images/initramfs.cpio.gz",
+    "guest-images/freertos.bin",
+];
+
+/// The QEMU profiles share a board ID, but only the dual layout loads these files.
+pub fn uses_dual_guest_images(cfg: &HyperSystemConfig) -> bool {
+    cfg.board_name == "qemu-virt"
+        && crate::boot::KernelProfile::DualOs
+            .check_assignments(cfg)
+            .is_ok()
+}
 
 /// Options controlling generated QEMU `aarch64` launch scripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,12 +131,18 @@ pub fn export_qemu_script(cfg: &HyperSystemConfig, opts: &QemuLaunchOptions) -> 
     );
     let _ = writeln!(out, "# The stock Taichu kernel uses its embedded H1CFG.");
     out.push_str("cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\"\n");
-    if cfg
+    let disks: Vec<_> = cfg
         .vms
         .iter()
         .flat_map(|vm| &vm.virtio_devices)
-        .any(|dev| dev.kind == VirtioDeviceKind::Blk && dev.backend_path == "nand_flash.img")
-    {
+        .filter(|dev| dev.kind == VirtioDeviceKind::Blk)
+        .map(|dev| dev.backend_path.as_str())
+        .collect();
+    if disks.iter().any(|path| disk_key(path).is_none()) {
+        out.push_str("echo 'Invalid block image path. Supply a raw disk filename.' >&2\nexit 1\n");
+        return out;
+    }
+    if disks.contains(&"nand_flash.img") {
         // Do not create or truncate a user-supplied disk on launch.
         out.push_str(concat!(
             "if [[ ! -e nand_flash.img ]]; then\n",
@@ -97,12 +152,54 @@ pub fn export_qemu_script(cfg: &HyperSystemConfig, opts: &QemuLaunchOptions) -> 
         ));
     }
 
-    let total_bytes: u64 = cfg
-        .platform
-        .ram_regions
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.size));
-    let ram_mib = total_bytes.div_ceil(1024 * 1024).max(512);
+    let dual = uses_dual_guest_images(cfg);
+    // Symlinks and hard links can change after the bundle leaves Studio.
+    // Compare the actual files before QEMU opens any disk for writing.
+    if !disks.is_empty() {
+        out.push_str("inputs=(\"${BASH_SOURCE[0]##*/}\"");
+        for path in [
+            opts.hypervisor_bin.as_str(),
+            &opts.config_blob_path,
+            &opts.dtb_path,
+        ]
+        .into_iter()
+        .chain(DUAL_GUEST_FILES.into_iter().filter(|_| dual))
+        .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, " {}", shell_quote(path));
+        }
+        out.push_str(")\nfor disk in");
+        for path in disks {
+            let _ = write!(out, " {}", shell_quote(disk_path(path)));
+        }
+        out.push_str("; do\n");
+        out.push_str(concat!(
+            "    for input in \"${inputs[@]}\"; do\n",
+            "        if [[ \"$disk\" -ef \"$input\" ]]; then\n",
+            "            printf 'Writable disk %s conflicts with %s\\n' \"$disk\" \"$input\" >&2\n",
+            "            exit 1\n",
+            "        fi\n",
+            "    done\n",
+            "    inputs+=(\"$disk\")\n",
+            "done\n",
+        ));
+    }
+
+    // QEMU virt backs a single contiguous span at 1 GiB. Summing the
+    // declared banks omits holes and can leave the last RTOS slot unbacked.
+    let banks = &cfg.platform.ram_regions;
+    let ram_bytes = if cfg.board_name == "qemu-virt" {
+        banks
+            .iter()
+            .filter(|r| r.size != 0 && r.attr != crate::MemAttr::Device)
+            .map(|r| r.host_pa.saturating_add(r.size))
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(crate::boot::EL2_RAM_START)
+    } else {
+        banks.iter().fold(0u64, |acc, r| acc.saturating_add(r.size))
+    };
+    let ram_mib = ram_bytes.div_ceil(1024 * 1024).max(512);
     let gic_ver = match cfg.platform.gic.version {
         GicVersion::V2 => "2",
         GicVersion::V3 | GicVersion::V4 => "3",
@@ -135,28 +232,28 @@ pub fn export_qemu_script(cfg: &HyperSystemConfig, opts: &QemuLaunchOptions) -> 
     let _ = writeln!(out, "  -nographic \\");
     let _ = writeln!(out, "  -serial mon:stdio \\");
 
-    for vm in &cfg.vms {
-        for vdev in &vm.virtio_devices {
+    // Display names are local to a guest and may contain arbitrary text.
+    // QEMU backend IDs must be unique in the entire machine.
+    for (vm_index, vm) in cfg.vms.iter().enumerate() {
+        for (dev_index, vdev) in vm.virtio_devices.iter().enumerate() {
+            let id = format!("vm{vm_index}-dev{dev_index}");
             match vdev.kind {
                 VirtioDeviceKind::Blk => {
                     let drive_arg = format!(
-                        "if=none,file={},format=raw,id={}",
-                        qemu_escape_val(&vdev.backend_path),
-                        qemu_escape_val(&vdev.name)
+                        "if=none,file={},format=raw,id={id}",
+                        qemu_escape_val(&vdev.backend_path)
                     );
-                    let dev_arg =
-                        format!("virtio-blk-device,drive={}", qemu_escape_val(&vdev.name));
+                    let dev_arg = format!("virtio-blk-device,drive={id}");
                     let _ = writeln!(out, "  -drive {} \\", shell_quote(&drive_arg));
                     let _ = writeln!(out, "  -device {} \\", shell_quote(&dev_arg));
                 }
                 VirtioDeviceKind::Net => {
-                    let mac = vdev.mac_addr.as_deref().unwrap_or("52:54:00:12:34:56");
-                    let netdev_arg = format!("user,id={}", qemu_escape_val(&vdev.name));
-                    let dev_arg = format!(
-                        "virtio-net-device,netdev={},mac={}",
-                        qemu_escape_val(&vdev.name),
-                        qemu_escape_val(mac)
-                    );
+                    let netdev_arg = format!("user,id={id}");
+                    let mut dev_arg = format!("virtio-net-device,netdev={id}");
+                    // With no override, QEMU allocates a MAC per interface.
+                    if let Some(mac) = &vdev.mac_addr {
+                        let _ = write!(dev_arg, ",mac={}", qemu_escape_val(mac));
+                    }
                     let _ = writeln!(
                         out,
                         "  -netdev {} -device {} \\",
@@ -169,24 +266,18 @@ pub fn export_qemu_script(cfg: &HyperSystemConfig, opts: &QemuLaunchOptions) -> 
         }
     }
 
-    // The public QEMU presets share a board ID. Only the dedicated dual-OS
-    // layout consumes the Linux and FreeRTOS images produced by the builder.
-    if cfg.board_name == "qemu-virt"
-        && crate::boot::KernelProfile::DualOs
-            .check_assignments(cfg)
-            .is_ok()
-    {
+    if dual {
         let linux = &cfg.vms[0].os_images;
         let rtos = &cfg.vms[1].os_images;
-        for (file, pa) in [
-            ("Image", linux.kernel_load_pa),
-            ("linux-guest-auto.dtb", linux.dtb_load_pa),
-            ("initramfs.cpio.gz", linux.ramdisk_load_pa),
-            ("freertos.bin", rtos.kernel_load_pa),
-        ] {
+        for (file, pa) in DUAL_GUEST_FILES.into_iter().zip([
+            linux.kernel_load_pa,
+            linux.dtb_load_pa,
+            linux.ramdisk_load_pa,
+            rtos.kernel_load_pa,
+        ]) {
             let _ = writeln!(
                 out,
-                "  -device 'loader,file=guest-images/{file},addr=0x{pa:x},force-raw=on' \\"
+                "  -device 'loader,file={file},addr=0x{pa:x},force-raw=on' \\"
             );
         }
     }

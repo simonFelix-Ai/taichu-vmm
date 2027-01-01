@@ -69,10 +69,13 @@ exit "$EXIT"
     def replay(self, dual, log, exit_code=0, success=False, newline="\r\n"):
         name = "run_qemu_dual.sh" if dual else "run_qemu.sh"
         (self.root / "transcript").write_bytes(log.replace("\n", newline).encode())
+        # Only the stall case tests the deadline. Give ordinary transcript
+        # replays time to start even during a concurrent SDK build.
+        deadline = "1" if exit_code == "stall" else "5"
         env = dict(PATH=f"{self.root}:{os.environ['PATH']}", EXIT=str(exit_code),
-                   TAICHU_QEMU_TIMEOUT="1", TAICHU_QEMU_DUAL_TIMEOUT="1")
+                   TAICHU_QEMU_TIMEOUT=deadline, TAICHU_QEMU_DUAL_TIMEOUT=deadline)
         result = subprocess.run([self.root / name], cwd=self.root, env=env,
-                                capture_output=True, text=True, timeout=6)
+                                capture_output=True, text=True, timeout=10)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, success, output)
         self.assertEqual("SUCCESS:" in output, success, output)

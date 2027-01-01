@@ -48,7 +48,8 @@ pub fn report_mpam(cpu: usize) {
     }
     crate::kprintln!(
         "[TAICHU-EL2] pCPU {cpu} MPAM major={} minor={}",
-        (pfr0 >> 40) & 0xf, (pfr1 >> 16) & 0xf,
+        (pfr0 >> 40) & 0xf,
+        (pfr1 >> 16) & 0xf,
     );
 }
 

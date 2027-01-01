@@ -196,6 +196,46 @@ fn pending_doorbell_kicks_only_newly_enabled_remote_recipients() {
 }
 
 #[test]
+fn remote_redistributor_wakes_only_newly_deliverable_private_irqs() {
+    use taichu_arch::gicv3::gicr;
+
+    let cfg = test_qemu_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 32).unwrap();
+    let mut sched = PriorityScheduler::new(4);
+    let mut mgr =
+        PartitionManager::create_all_from_config(&cfg, &mut alloc, &mut sched, 0).unwrap();
+    let telemetry = TelemetryRing::new(LogLevel::Info);
+    let vm = &mut mgr.partitions[1];
+    vm.vcpus[1].state = VcpuState::Running;
+    let mut write = |vm: &mut VmPartition, target: usize, reg: usize, val| {
+        let ipa = vm.vgic_gicr_base.as_u64() + (target * gicr::STRIDE_V3 + reg) as u64;
+        let mut frame = TrapFrame::new();
+        frame.esr_el2 = make_dabt_esr(true, 4, 1);
+        frame.hpfar_el2 = (ipa >> 12) << 4;
+        frame.far_el2 = ipa & 0xfff;
+        frame.x[1] = val;
+        let mut kicks = alloc::vec::Vec::new();
+        let outcome = handle_sync_trap_with_sgi(vm, 0, &mut frame, &mut sched, &telemetry, |cpu| {
+            kicks.push(cpu)
+        });
+        assert_eq!(outcome, TrapOutcome::AdvanceAndResume);
+        kicks
+    };
+    let ppi = 1 << 23;
+    assert!(write(vm, 1, gicr::ISPENDR0, ppi).is_empty());
+    assert_eq!(write(vm, 1, gicr::ISENABLER0, ppi), [3]);
+    assert!(write(vm, 1, gicr::ISENABLER0, ppi).is_empty());
+    assert!(write(vm, 1, gicr::ICPENDR0, ppi).is_empty());
+    assert_eq!(write(vm, 1, gicr::ISPENDR0, ppi), [3]);
+    assert!(write(vm, 1, gicr::ISPENDR0, ppi).is_empty());
+    assert_eq!(write(vm, 1, gicr::ISPENDR0, 1 << 7), [3]); // SGI
+    assert!(write(vm, 0, gicr::ISPENDR0, 1 << 7).is_empty());
+    vm.vcpus[1].state = VcpuState::Halted;
+    assert!(write(vm, 1, gicr::ISPENDR0, 1 << 8).is_empty());
+    assert!(vm.vgic.is_pending(VcpuId::new(1), IrqId::new(8)));
+}
+
+#[test]
 fn vendor_calls_require_hvc_and_an_exact_function_id() {
     let cfg = test_qemu_config();
     let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4020_0000), 1024).unwrap();

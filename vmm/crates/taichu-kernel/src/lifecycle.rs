@@ -44,7 +44,11 @@ const fn host_ram(cpu: usize) -> u64 {
 
 enum Slot {
     Empty,
-    Receiving { name: String, size: usize, written: usize },
+    Receiving {
+        name: String,
+        size: usize,
+        written: usize,
+    },
     Starting,
     Running,
     Stopping,
@@ -141,9 +145,12 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
             return Err("unexpected argument");
         }
         match op {
-            "help" => reply(true, format_args!(
+            "help" => reply(
+                true,
+                format_args!(
                 "list | unload SLOT | prepare SLOT NAME SIZE | data SLOT HEX | start SLOT | exit"
-            )),
+            ),
+            ),
             "exit" => {
                 state.runtime.console = false;
                 reply(true, format_args!("exit"));
@@ -154,7 +161,11 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
                     let name = vm.map_or("-", |vm| vm.name.as_str());
                     match state.runtime.slot(cpu) {
                         Slot::Empty => kprintln!("\n[TAICHU-GUEST] slot {cpu} empty"),
-                        Slot::Receiving { name, size, written } => kprintln!(
+                        Slot::Receiving {
+                            name,
+                            size,
+                            written,
+                        } => kprintln!(
                             "\n[TAICHU-GUEST] slot {cpu} receiving {name} {written}/{size}"
                         ),
                         Slot::Starting => kprintln!("\n[TAICHU-GUEST] slot {cpu} starting {name}"),
@@ -168,16 +179,25 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
         return Ok(());
     }
 
-    let cpu = args.next().and_then(|slot| slot.parse().ok()).filter(|&cpu| managed(cpu))
+    let cpu = args
+        .next()
+        .and_then(|slot| slot.parse().ok())
+        .filter(|&cpu| managed(cpu))
         .ok_or("slot must be 2 or 3")?;
     match op {
         "prepare" => {
-            let name = args.next().filter(|name| {
-                name.len() <= 32 && name.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+            let name = args
+                .next()
+                .filter(|name| {
+                    name.len() <= 32
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
                 })
-            }).ok_or("expected guest name (1..32 letters, digits, - or _)")?;
-            let size = args.next().and_then(|len| len.parse::<usize>().ok())
+                .ok_or("expected guest name (1..32 letters, digits, - or _)")?;
+            let size = args
+                .next()
+                .and_then(|len| len.parse::<usize>().ok())
                 .filter(|&len| (4..=MAX_IMAGE).contains(&len))
                 .ok_or("image must be 4 bytes to 64 MiB")?;
             if args.next().is_some() {
@@ -197,7 +217,11 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
                 core::ptr::write_bytes(host_ram(cpu) as *mut u8, 0, SLOT_RAM as usize);
                 clean_data_to_poc(host_ram(cpu), SLOT_RAM as usize);
             }
-            *state.runtime.slot(cpu) = Slot::Receiving { name: name.into(), size, written: 0 };
+            *state.runtime.slot(cpu) = Slot::Receiving {
+                name: name.into(),
+                size,
+                written: 0,
+            };
             reply(true, format_args!("prepare {cpu}"));
         }
         "data" => {
@@ -221,7 +245,9 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
             // SAFETY: This slot is offline and the sequential write fits its declared size.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(), (host_ram(cpu) as *mut u8).add(*written), len,
+                    bytes.as_ptr(),
+                    (host_ram(cpu) as *mut u8).add(*written),
+                    len,
                 );
             }
             *written += len;
@@ -231,7 +257,12 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
             if args.next().is_some() {
                 return Err("unexpected argument");
             }
-            let Slot::Receiving { name, size, written } = state.runtime.slot(cpu) else {
+            let Slot::Receiving {
+                name,
+                size,
+                written,
+            } = state.runtime.slot(cpu)
+            else {
                 return Err("slot must be prepared before starting");
             };
             if size != written {
@@ -260,7 +291,11 @@ fn command(state: &mut HypervisorState, line: &str) -> Result<(), &'static str> 
             };
 
             if let Err(error) = state.partitions.add_from_config(
-                &vm, &state.runtime.config, &mut state.alloc, &mut state.sched, read_cntpct(),
+                &vm,
+                &state.runtime.config,
+                &mut state.alloc,
+                &mut state.sched,
+                read_cntpct(),
             ) {
                 reply(false, format_args!("{error}"));
                 return Ok(());
@@ -362,13 +397,21 @@ pub fn unload(cpu: usize, frame: &mut TrapFrame) {
         // SAFETY: The only CPU has retired the VMID and the runtime lock prevents
         // re-entry. The optional PIO device is stopped and no DMA devices are assigned.
         unsafe {
-            state.partitions.remove_quiesced(id, &mut state.alloc, &mut state.sched)
+            state
+                .partitions
+                .remove_quiesced(id, &mut state.alloc, &mut state.sched)
                 .expect("managed partition exists");
         }
         console::detach_slot(cpu);
         GLOBAL_TELEMETRY.record(
-            LogLevel::Info, AuditEventKind::VmRemoved, id, VcpuId::BSP, read_cntpct(),
-            cpu as u32, host_ram(cpu), SLOT_RAM,
+            LogLevel::Info,
+            AuditEventKind::VmRemoved,
+            id,
+            VcpuId::BSP,
+            read_cntpct(),
+            cpu as u32,
+            host_ram(cpu),
+            SLOT_RAM,
         );
         kprintln!("\n[TAICHU-GUEST] unloaded slot {cpu}");
     }
@@ -391,12 +434,18 @@ pub fn enter_slot(cpu: usize, frame: &mut TrapFrame) {
         return;
     }
     let id = guest_id(cpu);
-    let vm = state.partitions.get_mut(id).expect("starting partition exists");
-    vm.vdev_bus.pl011_mut().expect("managed UART").set_tx_hook(Some(if cpu == FIRST_CPU {
-        console::vm1_pl011_tx_hook
-    } else {
-        console::vm2_pl011_tx_hook
-    }));
+    let vm = state
+        .partitions
+        .get_mut(id)
+        .expect("starting partition exists");
+    vm.vdev_bus
+        .pl011_mut()
+        .expect("managed UART")
+        .set_tx_hook(Some(if cpu == FIRST_CPU {
+            console::vm1_pl011_tx_hook
+        } else {
+            console::vm2_pl011_tx_hook
+        }));
     let vcpu = &mut vm.vcpus[0];
     let _ = state.sched.schedule_next(cpu as u32);
     vcpu.state = taichu_core::VcpuState::Running;
@@ -415,12 +464,19 @@ pub fn enter_slot(cpu: usize, frame: &mut TrapFrame) {
     PCPU_VM_ID[cpu].store(id.as_usize(), Ordering::Release);
     *state.runtime.slot(cpu) = Slot::Running;
     GLOBAL_TELEMETRY.record(
-        LogLevel::Info, AuditEventKind::VmCreated, id, VcpuId::BSP, read_cntpct(),
-        cpu as u32, host_ram(cpu), SLOT_RAM,
+        LogLevel::Info,
+        AuditEventKind::VmCreated,
+        id,
+        VcpuId::BSP,
+        read_cntpct(),
+        cpu as u32,
+        host_ram(cpu),
+        SLOT_RAM,
     );
     kprintln!(
         "[TAICHU-EL2] pCPU {cpu} launching '{}' vCPU 0 @ {:#018x}",
-        vm.name, frame.elr_el2,
+        vm.name,
+        frame.elr_el2,
     );
     kprintln!("\n[TAICHU-GUEST] running slot {cpu} {}", vm.name);
 }
@@ -457,14 +513,20 @@ pub(crate) fn reset_private_registers() {
 /// Console input routes by VMID. Return to Linux after the focused guest disappears.
 pub fn focus_next(state: &HypervisorState) {
     let current = console::focused_vm();
-    let next = (1..=END_CPU - FIRST_CPU).find(|&candidate| {
-        candidate > current && matches!(state.runtime.slots[candidate - 1], Slot::Running)
-    }).unwrap_or(0);
+    let next = (1..=END_CPU - FIRST_CPU)
+        .find(|&candidate| {
+            candidate > current && matches!(state.runtime.slots[candidate - 1], Slot::Running)
+        })
+        .unwrap_or(0);
     console::set_focus(next);
 }
 
 pub const fn focus_vm_id(index: usize) -> VmId {
-    if index == 0 { VmId::new(1) } else { guest_id(index + FIRST_CPU - 1) }
+    if index == 0 {
+        VmId::new(1)
+    } else {
+        guest_id(index + FIRST_CPU - 1)
+    }
 }
 
 pub fn acknowledge(irq: IrqId) {

@@ -77,7 +77,12 @@ pub fn request(cpu: usize, frame: &mut TrapFrame) {
     {
         // Serialize reset admission with the secondary's transition to running.
         let guard = HYPERVISOR_STATE.lock();
-        if guard.as_ref().expect("runtime installed").linux_boot.is_none() {
+        if guard
+            .as_ref()
+            .expect("runtime installed")
+            .linux_boot
+            .is_none()
+        {
             frame.x[0] = taichu_arch::vpsci::PsciStatus::Denied.as_i64() as u64;
             return;
         }
@@ -109,7 +114,10 @@ pub fn restart(frame: &mut TrapFrame) {
     let regions = {
         let guard = HYPERVISOR_STATE.lock();
         let state = guard.as_ref().expect("runtime installed");
-        let boot = state.linux_boot.as_ref().expect("restart requires a snapshot");
+        let boot = state
+            .linux_boot
+            .as_ref()
+            .expect("restart requires a snapshot");
         payload_regions(&boot.vms[0].os_images)
     };
     // SAFETY: Both Linux CPUs are stopped. Do the bulk restore without the
@@ -127,12 +135,17 @@ pub fn restart(frame: &mut TrapFrame) {
 
     let mut guard = HYPERVISOR_STATE.lock();
     let state = guard.as_mut().expect("runtime installed");
-    let boot = state.linux_boot.as_ref().expect("restart requires a snapshot");
+    let boot = state
+        .linux_boot
+        .as_ref()
+        .expect("restart requires a snapshot");
     let replaced = (|| {
         if state.partitions.get(VM).is_some() {
             // SAFETY: Both CPUs have retired their local interrupt and translation state.
             unsafe {
-                state.partitions.remove_quiesced(VM, &mut state.alloc, &mut state.sched)?;
+                state
+                    .partitions
+                    .remove_quiesced(VM, &mut state.alloc, &mut state.sched)?;
             }
         }
         state.partitions.add_from_config(

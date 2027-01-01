@@ -32,15 +32,19 @@ extern "C" {
 pub fn report(cpu: usize) {
     // SAFETY: Reads run with the EL2 vectors installed. A local undefined or
     // trapped instruction at one of these three PCs returns an explicit sentinel.
-    let (id, partition, scheme) = unsafe {
-        (qual_dsu_id(), qual_dsu_partition(), qual_dsu_scheme())
-    };
-    crate::kprintln!("[RKQUAL-DSU] cpu={cpu} id={id:#x} partition={partition:#x} scheme={scheme:#x}");
+    let (id, partition, scheme) =
+        unsafe { (qual_dsu_id(), qual_dsu_partition(), qual_dsu_scheme()) };
+    crate::kprintln!(
+        "[RKQUAL-DSU] cpu={cpu} id={id:#x} partition={partition:#x} scheme={scheme:#x}"
+    );
 }
 
 pub fn recover_read(frame: &mut TrapFrame, source: ExceptionSource) -> bool {
     if source != ExceptionSource::CurrentElSpxSync
-        || !matches!(frame.esr().ec(), ExceptionClass::Unknown | ExceptionClass::SysReg)
+        || !matches!(
+            frame.esr().ec(),
+            ExceptionClass::Unknown | ExceptionClass::SysReg
+        )
         || ![qual_dsu_id, qual_dsu_partition, qual_dsu_scheme]
             .iter()
             .any(|read| *read as usize as u64 == frame.elr_el2)

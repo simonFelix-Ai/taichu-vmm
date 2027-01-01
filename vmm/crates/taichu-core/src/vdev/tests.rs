@@ -58,6 +58,83 @@ fn vpci_partial_command_writes_do_not_acknowledge_status() {
 }
 
 #[test]
+fn multifunction_slot_is_discoverable_after_insert_or_replacement() {
+    let mut ecam = Vpci::new(Vpci::DEFAULT_ECAM_BASE, Vpci::DEFAULT_ECAM_SIZE);
+    let endpoint = |bdf| VpciFunction::ivshmem(bdf, 0xb100_0000, 0x9000_0000, 0x20_0000);
+    // A guest checks the header of function 0 before probing other functions.
+    ecam.add_function(endpoint(0x10));
+    ecam.add_function(endpoint(0x18));
+    assert_eq!(ecam.read(0x1_000e, 1), Ok(0));
+    ecam.add_function(endpoint(0x17));
+    assert_eq!(ecam.read(0x1_000e, 1), Ok(0x80));
+    assert_eq!(ecam.read(0x1_7000, 4), Ok(0x1110_1af4));
+    assert_eq!(ecam.read(0x1_800e, 1), Ok(0));
+    ecam.add_function(endpoint(0x10));
+    assert_eq!(ecam.read(0x1_000e, 1), Ok(0x80));
+    ecam.add_function(endpoint(0x109));
+    ecam.add_function(endpoint(0x108));
+    assert_eq!(ecam.read(0x10_800e, 1), Ok(0x80));
+}
+
+#[test]
+fn virtio_full_buffer_preserves_kicks_for_each_queue() {
+    let mut trap = VirtioMmioTrap::new(
+        "net",
+        VmId(1),
+        GuestPhysAddr::new(0xa00_0000),
+        IrqId(72),
+        VirtioDeviceKind::Net,
+    );
+    for q in [0, 1] {
+        trap.write(0x030, 4, q).unwrap();
+        trap.write(0x038, 4, 256).unwrap();
+        trap.write(0x044, 4, 1).unwrap();
+    }
+    for _ in 0..VirtioMmioTrap::MAX_PENDING_KICKS {
+        trap.write(0x050, 4, 0).unwrap();
+    }
+    trap.write(0x050, 4, 1).unwrap();
+    let kicks = trap.take_kicks();
+    assert!(kicks.iter().any(|k| k.queue_index == 0));
+    assert!(kicks.iter().any(|k| k.queue_index == 1));
+    assert!(kicks.len() <= VirtioMmioTrap::MAX_PENDING_KICKS);
+    assert!(trap.take_kicks().is_empty());
+}
+
+#[test]
+fn virtio_only_publishes_valid_and_stable_queue_layouts() {
+    let mut trap = VirtioMmioTrap::new(
+        "blk",
+        VmId(1),
+        GuestPhysAddr::new(0xa00_0000),
+        IrqId(72),
+        VirtioDeviceKind::Blk,
+    );
+    let max = trap.read(0x034, 4).unwrap();
+    for size in [0, 3, max * 2, 0x1_0008] {
+        trap.write(0x038, 4, size).unwrap();
+        trap.write(0x044, 4, 1).unwrap();
+        trap.write(0x050, 4, 0).unwrap();
+        assert_eq!(trap.read(0x044, 4), Ok(0), "size={size}");
+        assert_eq!(trap.queue_addrs(0), None);
+        assert!(trap.take_kicks().is_empty());
+    }
+    trap.write(0x038, 4, max).unwrap();
+    trap.write(0x044, 4, 1).unwrap();
+    trap.write(0x050, 4, 0).unwrap();
+    for reg in [0x038, 0x080, 0x084, 0x090, 0x094, 0x0a0, 0x0a4] {
+        trap.write(reg, 4, 8).unwrap();
+    }
+    assert_eq!(trap.queue_addrs(0), Some((max as u32, 0, 0, 0)));
+    trap.write(0x044, 4, 0).unwrap();
+    trap.write(0x038, 4, 8).unwrap();
+    trap.write(0x080, 4, 0x4000).unwrap();
+    trap.write(0x044, 4, 1).unwrap();
+    assert_eq!(trap.queue_addrs(0), Some((8, 0x4000, 0, 0)));
+    assert!(trap.take_kicks().is_empty());
+}
+
+#[test]
 fn disabling_a_queue_discards_only_its_stale_kicks() {
     let mut trap = VirtioMmioTrap::new(
         "net",
