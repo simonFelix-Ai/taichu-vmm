@@ -4,9 +4,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use taichu_arch::gicv3::{
-    num_list_registers, read_ich_elrsr_el2, write_icc_dir_el1, write_icc_eoir1_el1, write_ich_lr,
+    num_list_registers, read_ich_elrsr_el2, write_icc_eoir1_el1, write_ich_lr,
 };
-use taichu_arch::timer::{ctl, read_cntv_ctl_el0, timer_irq, write_cntv_ctl_el0};
+use taichu_arch::timer::timer_irq;
 use taichu_arch::vgicv3::VirtualGicV3;
 use taichu_arch::{IrqId, VcpuId};
 
@@ -41,11 +41,12 @@ pub fn deliver(cpu: usize, irq: IrqId) -> bool {
         return false;
     }
     let template = TIMER_LR.load(Ordering::Relaxed);
-    if template == INACTIVE {
+    // The generic path defers a disabled PPI at the physical GIC.
+    if template == INACTIVE || template == MASKED {
         return false;
     }
     let last = num_list_registers() - 1;
-    if template != MASKED && read_ich_elrsr_el2() & (1 << last) == 0 {
+    if read_ich_elrsr_el2() & (1 << last) == 0 {
         // A level-triggered PPI normally cannot reassert while the previous
         // interrupt is still active. Let the generic path handle that case.
         return false;
@@ -53,15 +54,8 @@ pub fn deliver(cpu: usize, irq: IrqId) -> bool {
     // SAFETY: This EL2 CPU has acknowledged its local timer. The reserved LR
     // cannot be overwritten by the distributor's generic LR allocator.
     unsafe {
-        if template == MASKED {
-            write_cntv_ctl_el0(read_cntv_ctl_el0() | ctl::IMASK);
-        } else {
-            write_ich_lr(last, template);
-        }
+        write_ich_lr(last, template);
         write_icc_eoir1_el1(irq);
-        if template == MASKED {
-            write_icc_dir_el1(irq);
-        }
     }
     true
 }

@@ -18,7 +18,10 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use taichu_arch::{uart::pl011_reg, GuestPhysAddr, IrqId, VmId};
-use taichu_config::{SysRegAcl, VirtioDeviceKind};
+use taichu_config::{
+    HardwarePlatform, IvshmemChannelConfig, SysRegAcl, VirtioDeviceConfig, VirtioDeviceKind,
+    PAGE_SIZE_4K,
+};
 
 /// Errors produced by [`VdevBus`] registration or MMIO dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +87,7 @@ pub struct Vpl011 {
 
 impl Vpl011 {
     pub const DEFAULT_BASE: GuestPhysAddr = GuestPhysAddr::new(0x0900_0000);
-    pub const DEFAULT_SIZE: u64 = 0x1000;
+    pub const DEFAULT_SIZE: u64 = PAGE_SIZE_4K;
     pub const DEFAULT_IRQ: IrqId = IrqId(33);
 
     const FR_RXFE: u32 = pl011_reg::FR_RXFE;
@@ -316,12 +319,8 @@ impl Vsyscfg {
 
     /// Creates a [`Vsyscfg`] covering the bounding 4 KiB-aligned page span of `rules`.
     pub fn from_rules(rules: Vec<SysRegAcl>) -> Option<Self> {
-        let min_addr = rules.iter().map(|r| r.reg_addr).min()?;
-        let max_addr = rules.iter().map(|r| r.reg_addr).max()?;
-        let base = GuestPhysAddr::new(min_addr & !0xFFF);
-        let end = ((max_addr + 8) + 0xFFF) & !0xFFF;
-        let size = end.saturating_sub(base.as_u64()).max(0x1000);
-        Some(Self::new(base, size, rules))
+        let (base, size) = SysRegAcl::mmio_window(&rules)?;
+        Some(Self::new(GuestPhysAddr::new(base), size, rules))
     }
 
     /// Installs optional hardware MMIO hooks used only for ACL-permitted addresses.
@@ -653,8 +652,10 @@ impl VpciFunction {
     /// Creates an IVSHMEM virtual PCI device (`1AF4:1110`, class `0x058000` RAM controller).
     pub fn ivshmem(bdf: u16, bar0_base: u64, bar2_shmem_base: u64, bar2_size: u32) -> Self {
         let mut bars = [VpciBar::default(); 6];
-        bars[0] = VpciBar::mmio32(bar0_base, 0x1000, false);
+        bars[0] = VpciBar::mmio32(bar0_base, IvshmemChannelConfig::BAR0_SIZE as u32, false);
         bars[2] = VpciBar::mmio32(bar2_shmem_base, bar2_size.max(0x1000), true);
+        // A high shared IPA needs the adjacent BAR3 register for bits 63:32.
+        bars[2].is_64bit = bar2_shmem_base > u32::MAX as u64;
         Self {
             bdf,
             vendor_id: 0x1AF4,
@@ -694,7 +695,16 @@ impl VpciFunction {
             0x0C => (self.header_type as u32) << 16,
             0x10..=0x24 => {
                 let idx = ((reg_aligned - 0x10) / 4) as usize;
-                self.bars[idx].read_u32()
+                if idx > 0 && self.bars[idx - 1].is_64bit {
+                    // All supported windows fit in the low 32 bits of the size.
+                    if self.bars[idx].size_probe {
+                        u32::MAX
+                    } else {
+                        (self.bars[idx - 1].base >> 32) as u32
+                    }
+                } else {
+                    self.bars[idx].read_u32()
+                }
             }
             0x2C => ((self.subsystem_id as u32) << 16) | (self.subsystem_vendor_id as u32),
             0x34 => self.cap_pointer() as u32,
@@ -731,7 +741,17 @@ impl VpciFunction {
                 self.command = (val as u16) & 0x0547;
                 self.status &= !(((val >> 16) as u16) & 0xF900);
             }
-            0x10..=0x24 => self.bars[((reg_aligned - 0x10) / 4) as usize].write_u32(val),
+            0x10..=0x24 => {
+                let idx = ((reg_aligned - 0x10) / 4) as usize;
+                if idx > 0 && self.bars[idx - 1].is_64bit {
+                    self.bars[idx].size_probe = val == u32::MAX;
+                    if !self.bars[idx].size_probe {
+                        write_u64_half(&mut self.bars[idx - 1].base, true, val);
+                    }
+                } else {
+                    self.bars[idx].write_u32(val);
+                }
+            }
             0x3C => self.interrupt_line = (val & 0xFF) as u8,
             _ => {
                 if let Some(msi) = &mut self.msi {
@@ -767,8 +787,9 @@ pub struct Vpci {
 }
 
 impl Vpci {
-    pub const DEFAULT_ECAM_BASE: GuestPhysAddr = GuestPhysAddr::new(0xB000_0000);
-    pub const DEFAULT_ECAM_SIZE: u64 = 0x100_0000; // 16 MiB (16 buses)
+    pub const DEFAULT_ECAM_BASE: GuestPhysAddr =
+        GuestPhysAddr::new(HardwarePlatform::DEFAULT_ECAM_BASE);
+    pub const DEFAULT_ECAM_SIZE: u64 = HardwarePlatform::DEFAULT_ECAM_SIZE;
 
     /// Creates a new virtual PCIe ECAM controller at `base` with `size` bytes.
     pub fn new(base: GuestPhysAddr, size: u64) -> Self {
@@ -953,7 +974,7 @@ impl IvshmemDevice {
             channel_name: cname,
             owner_vm,
             base,
-            size: 0x1000,
+            size: IvshmemChannelConfig::BAR0_SIZE,
             peer_id,
             max_peers,
             irq,
@@ -1155,7 +1176,7 @@ impl VirtioMmioTrap {
             name: name.into(),
             vm_id,
             base,
-            size: 0x200,
+            size: VirtioDeviceConfig::MMIO_SIZE,
             irq,
             device_id: Self::device_id_for_kind(kind),
             device_features_sel: 0,
@@ -1287,8 +1308,18 @@ impl MmioDevice for VirtioMmioTrap {
             }
             0x064 => self.interrupt_status &= !v,
             0x070 if v == 0 => {
+                // A reinitialized driver must not inherit the previous queues or their work.
                 self.status = 0;
-                self.queue_ready = [0; 4];
+                self.device_features_sel = 0;
+                self.driver_features = 0;
+                self.driver_features_sel = 0;
+                self.queue_sel = 0;
+                self.queue_num.fill(0);
+                self.queue_ready.fill(0);
+                self.queue_desc.fill(0);
+                self.queue_driver.fill(0);
+                self.queue_device.fill(0);
+                self.pending_kicks.clear();
                 self.interrupt_status = 0;
             }
             0x070 => self.status = v,

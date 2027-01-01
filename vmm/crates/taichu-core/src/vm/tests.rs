@@ -222,3 +222,48 @@ fn repeated_partition_replacement_and_failed_build_return_every_table_frame() {
     assert_eq!(alloc.used_frames(), 0);
     assert_eq!(alloc.double_free_events(), 0);
 }
+
+#[test]
+fn overflowing_register_windows_are_rejected_before_allocating_frames() {
+    let mut cfg = test_mmio_acl_config();
+    let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 16).unwrap();
+    cfg.default_sys_reg_acl[0].reg_addr = u64::MAX - 0x1003;
+    for prefix in [None, Some(4)] {
+        if let Some(addr) = prefix {
+            let mut rule = cfg.default_sys_reg_acl[0].clone();
+            rule.reg_addr = addr;
+            cfg.default_sys_reg_acl.push(rule);
+        }
+        assert!(matches!(
+            VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0),
+            Err(VmError::InvalidConfig(_))
+        ));
+        assert_eq!(alloc.used_frames(), 0);
+    }
+}
+
+#[test]
+fn ivshmem_requires_assigned_representable_backing_only_for_mounted_peers() {
+    for (addr, size) in [
+        (0, 0x0020_0000),
+        (0x9000_1000, 0x0020_0000),
+        (0x1_0000_0000, 0x8000_1000),
+    ] {
+        let mut cfg = test_qemu_config();
+        let ch = &mut cfg.ivshmem_channels[0];
+        ch.phys_addr = addr;
+        ch.size = size;
+        ch.peers.pop();
+        let mut alloc = PhysFrameAllocator::new_host_arena(PhysAddr::new(0x4200_0000), 16).unwrap();
+        assert!(matches!(
+            VmPartition::create_from_config(&cfg.vms[0], &cfg, &mut alloc, 0),
+            Err(VmError::InvalidConfig(_))
+        ));
+        assert_eq!(alloc.used_frames(), 0);
+        let other = VmPartition::create_from_config(&cfg.vms[1], &cfg, &mut alloc, 0).unwrap();
+        assert!(other
+            .stage2
+            .translate(GuestPhysAddr::new(addr), &alloc)
+            .is_none());
+    }
+}

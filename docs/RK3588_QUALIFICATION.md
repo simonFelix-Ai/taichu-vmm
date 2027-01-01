@@ -32,6 +32,10 @@ FreeRTOS 读取架构计数器，记录定时器截止点到 ISR 入口、ISR �
 
 新报告标记为 `schema: 2`。五个阶段都使用 `windows` 数组，`window_max_irq_us` 是窗口内最高值，`max_irq_us` 是包括窗口间隔的连续峰值。判定取两者较大值。持续观测周期 `observed_cycles` 至少覆盖全部窗口的样本数。旧报告的空闲数据是裸数组，Studio 仍可读取，缺失的连续计数显示为横线。旧版“已完成”结论不能替代新版峰值判定。
 
+判定 IRQ 峰值时使用原始计数与计数器频率，报告中四舍五入后的微秒值只供显示。每个窗口的 P99 均不得超过对应最大值。Linux 双核的忙碌率需要两份完整的起止计数，时间区间和计数增量必须有效。Linux 可能向下修正 `iowait`，因此允许它单独减少，但 `idle + iowait` 增量不能为负。
+
+Studio 的串口吞吐测试按指定轮数检查连续编号和起止时间。每轮两个 worker 各处理 256 MiB，两个结果都符合预期才计入该轮 512 MiB 的吞吐。Studio 默认要求 3 轮，缺少最后一轮同样判为失败。
+
 验收 FreeRTOS 支持一次提交 1–20 个连续窗口。先冻结连续计数再集中输出，采样中不切换串口焦点。`capture_mode=rtos_batch` 表示该方式，`serial_windows` 表示逐窗命令的兼容路径。两种方式的测量扰动和连续观测长度不同，不宜把全部峰值差异归于 VMM。P99 使用最近秩，原地保留最高 1% 及分位点。抖动窗口少一个相邻间隔，统计 2,047 次。
 
 同一个 FreeRTOS 实例依次测试关闭私有缓存时的空闲和满载、启用私有缓存时的空闲和满载，再测试 Linux 压测进程受 CPU 配额限制的情况。满载使用 `stress-ng` 的两个 CPU worker 和两个 STREAM worker，报告 Linux 各核忙碌率与 STREAM 读写速率。报告另记 STREAM worker 合计用户和系统 CPU 时间 `stream_cpu_s` 以及实际时长 `stream_wall_s`，单位为秒。四个 worker 竞争同一配额时，分到 STREAM 的 CPU 时间会波动。吞吐始终采用两路 STREAM 报告的原始读写速率之和。限制配置是 `cpu.max=60000 100000`，即每 100 ms 合计允许占用 60 ms CPU。该配额用于比较减少 CPU 侧内存流量的效果。NPU 或 ISP 自身的 DMA 流量需要在对应硬件主设备侧管控。
@@ -39,6 +43,8 @@ FreeRTOS 读取架构计数器，记录定时器截止点到 ISR 入口、ISR �
 启动日志记录参与运行的各核 MPAM 特性字段。RK3588 的 A55 与 A76 共享 DSU L3。只有确认物理地址到 LLC set 的索引规则，并且让页分配、Stage-2 映射和共享区一起实施颜色约束后，才能用 Cache Coloring 隔离 LLC 容量。DDR 仲裁需要单独验证。Rockchip TRM 将 CPU 侧 QoS 描述为 DSU 端口级；同一个 DSU 服务两域时，调整 CPU 端口优先级不能给两个 Guest 分别配置带宽。NPU、ISP 等独立 master 可依据 TRM 的探针和 shaping 表分别验证带宽上限，并同时记录 DDR 计数器与 RTOS 尾延迟。[RK3588 DSU 设备树](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi) · [Rockchip RK3588 TRM Part 2](https://rockchip.fr/Rockchip%20RK3588%20TRM%20V1.0%20Part2.pdf#page=18) · [Arm MPAM 架构说明](https://documentation-service.arm.com/static/616ecbabac265639eac5957d#page=22)
 
 ## 模型、视觉与隔离验证
+
+使用 `TAICHU_OFFLINE=1` 构建时，请预先准备 Guest 缓存、stress-ng 源码归档、`taichu-rk3588-workloads:local` 镜像，以及 `out/rk3588/real-load/` 下的 `qwen.gguf` 和对应的 llama.cpp 源码或已编译的 `llama-bench`。需要构建 ThreadX 时，提前准备指定版本源码或设置 `THREADX_SRC_DIR`。此开关限制自动下载和构建容器的外网访问。实板部署仍需按所选流程准备本地网络与串口。
 
 在 Studio 的实板验收项目选择 **模型、视觉与隔离验证**，选择板卡当前状态和采样轮数，再点击 **部署并运行验收**。首次运行准备固定版本的 llama.cpp 与经过 SHA-256 校验的 Qwen2.5-0.5B-Instruct Q4_K_M 权重。板载 Linux 通过直连网口把本次启动所需的文件以可续传的 HTTP 下载暂存到 `/userdata`。U-Boot 按偏移读取各镜像并逐项校验 CRC32。模型所在的 initramfs 装入独立的 1.25 GiB Guest RAM 前，先核对 RAM 范围并清零。测试结束自动返回板载 Linux 清理暂存文件，报告记录清理状态。
 

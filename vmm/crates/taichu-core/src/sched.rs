@@ -439,54 +439,36 @@ impl PriorityScheduler {
         allow_halted: bool,
     ) -> Result<SchedDecision, SchedError> {
         let idx = self.lookup_idx(key).ok_or(SchedError::UnknownVcpu(key))?;
-        let pcpu = self.entries[idx].pcpu_id as usize;
-        let state = self.entries[idx].state;
-        if state == VcpuState::Faulted || (!allow_halted && state == VcpuState::Halted) {
-            return Ok(SchedDecision::KeepRunning(
-                self.pcpu_queues[pcpu].current_key,
-            ));
+        let entry = &self.entries[idx];
+        let pcpu = entry.pcpu_id;
+        let queue = &mut self.pcpu_queues[pcpu as usize];
+        if entry.state == VcpuState::Faulted || (!allow_halted && entry.state == VcpuState::Halted)
+        {
+            return Ok(SchedDecision::KeepRunning(queue.current_key));
         }
 
-        if self.pcpu_queues[pcpu].current_idx == Some(idx) {
-            self.entries[idx].state = VcpuState::Running;
-            return Ok(SchedDecision::KeepRunning(Some(key)));
-        }
-
-        let woken_prio = self.entries[idx].priority;
-        if let Some(cur_idx) = self.pcpu_queues[pcpu].current_idx {
-            let cur_key = self.entries[cur_idx].key;
-            if woken_prio < self.entries[cur_idx].priority {
-                self.pcpu_queues[pcpu].remove_idx(idx, &mut self.entries);
-                self.entries[cur_idx].state = VcpuState::Ready;
-                self.pcpu_queues[pcpu].push_ready_idx(cur_idx, &mut self.entries);
-
-                self.entries[idx].state = VcpuState::Running;
-                self.entries[idx].remaining_ticks = self.entries[idx].time_slice_ticks;
-                self.pcpu_queues[pcpu].current_idx = Some(idx);
-                self.pcpu_queues[pcpu].current_key = Some(key);
-                self.pcpu_queues[pcpu].preempt_count += 1;
-                return Ok(SchedDecision::Preempt {
-                    from: Some(cur_key),
-                    to: key,
-                });
+        // Bypass enqueue + dequeue only if the newcomer outranks both the
+        // running vCPU and every queued vCPU. Ties preserve FIFO order.
+        let best = queue.highest_ready_priority().unwrap_or(IDLE_PRIORITY);
+        let current = queue
+            .current_idx
+            .map_or(IDLE_PRIORITY, |i| self.entries[i].priority);
+        if entry.priority < best.min(current) {
+            let prev = queue.current_key;
+            if let Some(i) = queue.current_idx {
+                self.entries[i].state = VcpuState::Ready;
+                queue.push_ready_idx(i, &mut self.entries);
             }
-        } else {
-            self.pcpu_queues[pcpu].remove_idx(idx, &mut self.entries);
-            self.entries[idx].state = VcpuState::Running;
-            self.entries[idx].remaining_ticks = self.entries[idx].time_slice_ticks;
-            self.pcpu_queues[pcpu].current_idx = Some(idx);
-            self.pcpu_queues[pcpu].current_key = Some(key);
-            return Ok(SchedDecision::Preempt {
-                from: None,
-                to: key,
-            });
+            return Ok(self.dispatch(pcpu as usize, idx, prev));
         }
-
-        self.entries[idx].state = VcpuState::Ready;
-        self.pcpu_queues[pcpu].push_ready_idx(idx, &mut self.entries);
-        Ok(SchedDecision::KeepRunning(
-            self.pcpu_queues[pcpu].current_key,
-        ))
+        if queue.current_idx != Some(idx) {
+            self.entries[idx].state = VcpuState::Ready;
+            queue.push_ready_idx(idx, &mut self.entries);
+        }
+        if current <= best {
+            return Ok(SchedDecision::KeepRunning(queue.current_key));
+        }
+        Ok(self.schedule_next(pcpu))
     }
 
     /// Blocks `key` (e.g. WFI or `CPU_SUSPEND`) and picks the next runnable vCPU on its pCPU.
@@ -668,7 +650,10 @@ impl PriorityScheduler {
         let idx = self.lookup_idx(key).ok_or(SchedError::UnknownVcpu(key))?;
         let pcpu = self.entries[idx].pcpu_id;
         let pcpu_u = pcpu as usize;
-        if self.entries[idx].state == VcpuState::Faulted {
+        if matches!(
+            self.entries[idx].state,
+            VcpuState::Faulted | VcpuState::Halted
+        ) {
             return Ok(SchedDecision::KeepRunning(
                 self.pcpu_queues[pcpu_u].current_key,
             ));
@@ -692,23 +677,28 @@ impl PriorityScheduler {
             return SchedDecision::Idle;
         }
         if let Some(next_idx) = self.pcpu_queues[pcpu].pop_highest_idx(&mut self.entries) {
-            let entry = &mut self.entries[next_idx];
-            entry.state = VcpuState::Running;
-            entry.remaining_ticks = entry.time_slice_ticks;
-            let next_key = entry.key;
-            self.pcpu_queues[pcpu].current_idx = Some(next_idx);
-            self.pcpu_queues[pcpu].current_key = Some(next_key);
-            if prev.is_some() && prev != Some(next_key) {
-                self.pcpu_queues[pcpu].preempt_count += 1;
-            }
-            return SchedDecision::Preempt {
-                from: prev,
-                to: next_key,
-            };
+            return self.dispatch(pcpu, next_idx, prev);
         }
         self.pcpu_queues[pcpu].current_idx = None;
         self.pcpu_queues[pcpu].current_key = None;
         SchedDecision::Idle
+    }
+
+    #[inline(always)]
+    fn dispatch(&mut self, pcpu: usize, next_idx: usize, prev: Option<VcpuKey>) -> SchedDecision {
+        let entry = &mut self.entries[next_idx];
+        entry.state = VcpuState::Running;
+        entry.remaining_ticks = entry.time_slice_ticks;
+        let queue = &mut self.pcpu_queues[pcpu];
+        queue.current_idx = Some(next_idx);
+        queue.current_key = Some(entry.key);
+        if prev.is_some() && prev != Some(entry.key) {
+            queue.preempt_count += 1;
+        }
+        SchedDecision::Preempt {
+            from: prev,
+            to: entry.key,
+        }
     }
 }
 

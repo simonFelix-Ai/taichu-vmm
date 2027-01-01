@@ -18,7 +18,9 @@ use taichu_arch::mmu::{
 use taichu_arch::vgicv3::VirtualGicV3;
 use taichu_arch::{context::TrapFrame, gicv3::gicr};
 use taichu_arch::{GuestPhysAddr, IrqId, PhysAddr, VcpuId, VmId};
-use taichu_config::{HyperSystemConfig, MemAttr, SchedPolicy, SysRegAcl, VmConfig, VmType};
+use taichu_config::{
+    HyperSystemConfig, IvshmemChannelConfig, MemAttr, SchedPolicy, SysRegAcl, VmConfig, VmType,
+};
 
 use crate::mm::{MemoryError, PhysFrameAllocator};
 use crate::sched::{PriorityScheduler, SchedError, VcpuKey};
@@ -160,6 +162,21 @@ impl VmPartition {
         let mut ivshm_mounts: Vec<(&str, u16, u16, u64, u64, u16)> = Vec::new();
         for chan in &sys_cfg.ivshmem_channels {
             if let Some(peer_pos) = chan.peers.iter().position(|p| p.vm_name == vm_cfg.name) {
+                if chan.phys_addr == 0 {
+                    return Err(VmError::InvalidConfig(
+                        "IVSHMEM backing has not been assigned",
+                    ));
+                }
+                if chan.size > IvshmemChannelConfig::MAX_BAR2_SIZE {
+                    return Err(VmError::InvalidConfig(
+                        "IVSHMEM exceeds the 2 GiB BAR2 limit",
+                    ));
+                }
+                if chan.phys_addr & (chan.bar2_alignment() - 1) != 0 {
+                    return Err(VmError::InvalidConfig(
+                        "IVSHMEM backing is misaligned for BAR2",
+                    ));
+                }
                 let bdf = taichu_config::parse_bdf(&chan.peers[peer_pos].bdf).unwrap_or(0x0010);
                 ivshm_mounts.push((
                     chan.name.as_str(),
@@ -194,27 +211,18 @@ impl VmPartition {
             vdev_bus.register(VdevSlot::Pl011(Vpl011::new(uart_base, uart_irq)))?;
         }
         if !acl_rules.is_empty() {
-            if let Some(syscfg) = Vsyscfg::from_rules(acl_rules) {
-                vdev_bus.register(VdevSlot::Syscfg(syscfg))?;
-            }
+            let syscfg = Vsyscfg::from_rules(acl_rules)
+                .ok_or(VmError::InvalidConfig("Vsyscfg window overflows u64"))?;
+            vdev_bus.register(VdevSlot::Syscfg(syscfg))?;
         }
         if !ivshm_mounts.is_empty() || !vm_cfg.pci_devices.is_empty() {
-            let ecam_base = sys_cfg
-                .platform
-                .pci_ranges
-                .first()
-                .map_or(Vpci::DEFAULT_ECAM_BASE, |r| GuestPhysAddr::new(r.cfg_base));
-            let ecam_size = sys_cfg
-                .platform
-                .pci_ranges
-                .first()
-                .map_or(Vpci::DEFAULT_ECAM_SIZE, |r| r.cfg_size.max(0x10_0000));
-            let mut vpci = Vpci::new(ecam_base, ecam_size);
-            let bar0_base_start = 0xB100_0000u64;
+            let (ecam_base, ecam_size) = sys_cfg.platform.virtual_ecam();
+            let (bar0_base, _) = sys_cfg.platform.ivshmem_bar0_window(ivshm_mounts.len());
+            let mut vpci = Vpci::new(GuestPhysAddr::new(ecam_base), ecam_size);
             for (idx, (cname, peer_id, max_peers, shmem_pa, shmem_sz, bdf)) in
                 ivshm_mounts.into_iter().enumerate()
             {
-                let bar0 = bar0_base_start + (idx as u64) * 0x1000;
+                let bar0 = bar0_base + (idx as u64) * IvshmemChannelConfig::BAR0_SIZE;
                 let irq = IrqId::new(90 + (idx as u32));
                 vpci.add_function(VpciFunction::ivshmem(bdf, bar0, shmem_pa, shmem_sz as u32));
                 vdev_bus.register(VdevSlot::Ivshmem(IvshmemDevice::new(
@@ -230,9 +238,7 @@ impl VmPartition {
         }
 
         for (idx, vdev) in vm_cfg.virtio_devices.iter().enumerate() {
-            let mmio_base = vdev
-                .mmio_base
-                .unwrap_or(0x0A00_0000 + (idx as u64) * 0x1000);
+            let mmio_base = vdev.effective_mmio_base(idx);
             let irq = IrqId::new(vdev.irq.unwrap_or(72 + (idx as u32)));
             vdev_bus.register(VdevSlot::VirtioTrap(VirtioMmioTrap::new(
                 vdev.name.clone(),

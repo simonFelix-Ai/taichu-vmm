@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for tool in aarch64-linux-gnu-gcc aarch64-linux-gnu-ld aarch64-linux-gnu-objcopy make flex bison bc dtc cpio gzip tar xz bzip2 curl python3 file; do
+for tool in aarch64-linux-gnu-gcc aarch64-linux-gnu-ld aarch64-linux-gnu-objcopy make flex bison bc dtc cpio gzip tar xz bzip2 python3 file; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "[build_dual_os_from_source] ERROR: Required tool '${tool}' not found in PATH." >&2
         echo "[build_dual_os_from_source] Hint: Run via ./scripts/docker-env.sh build-guests" >&2
@@ -52,6 +52,11 @@ mkdir -p "${OUT_DIR}" "${CACHE_DIR}"
 fetch_first_ok() {
     local out_path="$1"
     shift
+    if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+        echo "[build_dual_os_from_source] Offline mode requires cached $out_path" >&2
+        return 1
+    fi
+    command -v curl >/dev/null || { echo "Install curl to download $out_path" >&2; return 1; }
     local url
     for url in "$@"; do
         echo "[build_dual_os_from_source] Fetching ${url} ..."

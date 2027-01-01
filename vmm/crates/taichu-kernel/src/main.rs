@@ -15,6 +15,8 @@ mod profile;
 mod stage1;
 #[cfg(feature = "dual-os")]
 mod lifecycle;
+#[cfg(feature = "dual-os")]
+mod linux_cpu;
 #[cfg(feature = "rk3588-qual")]
 mod rtos_timer;
 #[cfg(feature = "rk3588-qual")]
@@ -45,7 +47,7 @@ use taichu_arch::sysreg::{
     write_vmpidr_el2, write_vtcr_el2, write_vttbr_el2, ExceptionClass,
 };
 #[cfg(feature = "dual-os")]
-use taichu_arch::timer::{ctl, read_cntv_ctl_el0, write_cntv_ctl_el0};
+use taichu_arch::timer::timer_irq;
 #[cfg(not(feature = "dual-os"))]
 use taichu_arch::timer::ticks_to_ns;
 use taichu_arch::timer::{read_cntfrq_hz, read_cntpct};
@@ -85,17 +87,6 @@ static PCPU_VM_ID: [AtomicUsize; MAX_DUAL_OS_CPUS] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0),
 ];
-#[cfg(feature = "dual-os")]
-static PCPU_VCPU_IDX: [AtomicUsize; MAX_DUAL_OS_CPUS] = [
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-];
 
 #[derive(Default)]
 struct TrapMetrics {
@@ -120,6 +111,9 @@ struct HypervisorState {
     metrics: TrapMetrics,
     #[cfg(feature = "dual-os")]
     runtime: lifecycle::RuntimeGuests,
+    // Physical CPUs whose timer PPI is held off until the guest enables it.
+    #[cfg(feature = "dual-os")]
+    deferred_timer_ppis: u32,
     #[cfg(all(feature = "rk3588", feature = "dual-os"))]
     linux_boot: Option<taichu_config::HyperSystemConfig>,
 }
@@ -375,7 +369,8 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
         #[cfg(feature = "rk3588-qual")]
         platform::prepare_can(pcpu_rtos);
         PCPU_VM_ID[pcpu0].store(partitions.partitions[0].id.as_usize(), Ordering::Release);
-        PCPU_VCPU_IDX[pcpu0].store(0, Ordering::Release);
+        let _ = sched.schedule_next(pcpu0 as u32);
+        partitions.mark_running(taichu_core::VcpuKey::new(linux_cpu::VM, VcpuId::BSP));
 
         let vttbr = partitions.partitions[0].stage2.vttbr_el2();
         let linux_vm_id = partitions.partitions[0].id;
@@ -422,12 +417,12 @@ pub extern "C" fn rust_main(dtb_pa: u64) -> ! {
             uart_irq,
             metrics: TrapMetrics::default(),
             runtime,
+            deferred_timer_ppis: 0,
             #[cfg(feature = "rk3588")]
             linux_boot,
         });
 
-        #[cfg(feature = "rk3588")]
-        start_physical_cpu(linux_restart::SECONDARY);
+        start_physical_cpu(linux_cpu::SECONDARY);
         start_physical_cpu(pcpu_rtos);
         start_physical_cpu(lifecycle::END_CPU - 1);
 
@@ -630,40 +625,17 @@ fn secondary_cpu_main(cpu_id: u64) -> ! {
     #[cfg(feature = "rk3588")]
     kprintln!("[TAICHU-EL2] pCPU {cpu} enabled GICv3 CPU interface");
 
-    #[cfg(feature = "rk3588")]
-    if cpu == linux_restart::SECONDARY {
-        let mut frame = lifecycle::idle_frame();
-        linux_restart::park_secondary(&mut frame);
-        linux_restart::start_secondary(&mut frame);
-        // SAFETY: This CPU enters either its Linux context or EL2 idle.
-        unsafe { enter_trap_frame(&frame) };
-    }
-
-    if lifecycle::managed(cpu) {
+    let mut frame = lifecycle::idle_frame();
+    if cpu == linux_cpu::SECONDARY {
+        linux_cpu::park(cpu, &mut frame);
+        linux_cpu::start_if_ready(cpu, &mut frame);
+    } else {
+        assert!(lifecycle::managed(cpu));
         // SAFETY: Physical wake IRQs must target EL2 while this CPU has no guest.
         unsafe { write_hcr_el2(lifecycle::IDLE_HCR_EL2) };
-        let mut frame = lifecycle::idle_frame();
         lifecycle::enter_slot(cpu, &mut frame);
-        // SAFETY: Either a complete guest context or an EL2 idle context on this CPU.
-        unsafe { enter_trap_frame(&frame) };
     }
-
-    let vm_id = VmId::new(PCPU_VM_ID[cpu].load(Ordering::Acquire) as u16);
-    let vcpu_idx = PCPU_VCPU_IDX[cpu].load(Ordering::Acquire);
-    let frame = {
-        let mut guard = HYPERVISOR_STATE.lock();
-        let state = guard.as_mut().expect("runtime state installed");
-        let vm = state.partitions.get_mut(vm_id).expect("secondary partition exists");
-        let vcpu = &vm.vcpus[vcpu_idx];
-        kprintln!(
-            "[TAICHU-EL2] pCPU {} launching '{}' vCPU {} @ {:#018x}",
-            cpu, vm.name, vcpu_idx, vcpu.trap_frame.elr_el2,
-        );
-        install_guest_context(vcpu, &vm.stage2, &state.alloc);
-        vcpu.trap_frame
-    };
-
-    // SAFETY: The secondary's guest registers and Stage-2 tables are installed.
+    // SAFETY: Either a complete guest context or EL2 idle on this dedicated CPU.
     unsafe { enter_trap_frame(&frame) };
 }
 
@@ -823,6 +795,11 @@ fn print_shutdown_summary_and_halt(
     kprintln!("[TAICHU-EL2] System shutdown complete");
     #[cfg(feature = "rk3588")]
     platform::reset_after_smoke_test();
+    #[cfg(not(feature = "rk3588"))]
+    // SAFETY: Only the QEMU smoke profile reaches this PSCI SYSTEM_OFF call.
+    unsafe {
+        let _ = taichu_arch::sysreg::smc_call(0x8400_0008, 0, 0, 0);
+    }
     halt_forever()
 }
 
@@ -989,6 +966,70 @@ fn sync_vm_uart_irq(vm: &mut taichu_core::VmPartition, uart_irq: IrqId, cur_vcpu
     0
 }
 
+// The physical UART remains routed to pCPU 0 even when Linux offlines CPU 0.
+#[cfg(feature = "dual-os")]
+fn handle_uart_rx(cpu: usize, active: Option<(VmId, VcpuId)>) -> u32 {
+    let mut kick_mask = 0;
+    let mut rx_buf = [0u8; 64];
+    let mut rx_len = 0usize;
+    while rx_len < rx_buf.len() {
+        let Some(b) = console::try_getc_physical() else {
+            break;
+        };
+        rx_buf[rx_len] = b;
+        rx_len += 1;
+    }
+
+    for &b in &rx_buf[..rx_len] {
+        let mut guard = HYPERVISOR_STATE.lock();
+        if let Some(state) = guard.as_mut() {
+            if lifecycle::serial_byte(state, b) {
+                continue;
+            }
+            if b == 0x1D {
+                lifecycle::focus_next(state);
+                continue;
+            }
+            let target_vm = lifecycle::focus_vm_id(console::focused_vm());
+            if let Some(vm) = state.partitions.get_mut(target_vm) {
+                if let Some(pl011) = vm.vdev_bus.pl011_mut() {
+                    pl011.push_rx_bytes(&[b]);
+                }
+                let uart_irq = state.uart_irq;
+                let asserted = vm
+                    .vdev_bus
+                    .pl011_mut()
+                    .is_some_and(|pl011| pl011.is_irq_asserted());
+                if asserted {
+                    vm.vgic.inject_irq(VcpuId::BSP, uart_irq, None);
+                    let target_vcpu = vm.vgic.spi_target(uart_irq);
+                    if active == Some((target_vm, target_vcpu)) {
+                        let mut hw_lrs = hardware_lrs(cpu);
+                        vm.vgic.sync_to_lrs(target_vcpu, &mut hw_lrs);
+                    } else if let Some(v) = vm.vcpus.get(target_vcpu.as_usize()) {
+                        if v.is_runnable() {
+                            kick_mask |= 1u32 << v.pcpu_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    kick_mask
+}
+
+/// Release a physical PPI when its virtual interrupt is enabled or its guest
+/// has retired and quiesced the timer. Call under the hypervisor state lock.
+#[cfg(feature = "dual-os")]
+fn resume_timer_ppi(deferred: &mut u32, cpu: usize) {
+    let bit = 1u32 << cpu;
+    if *deferred & bit != 0 {
+        // SAFETY: Only initialized redistributors enter the deferred mask.
+        unsafe { platform::gic().enable_irq(cpu, timer_irq::EL1_VIRT) };
+        *deferred &= !bit;
+    }
+}
+
 #[cfg(feature = "dual-os")]
 fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     let cpu = current_cpu_id();
@@ -996,16 +1037,19 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     if dsu_probe::recover_read(frame, source) {
         return;
     }
-    #[cfg(feature = "rk3588")]
-    if cpu <= linux_restart::SECONDARY && source == ExceptionSource::CurrentElSpxIrq {
+    if cpu <= linux_cpu::SECONDARY && source == ExceptionSource::CurrentElSpxIrq {
         let irq = read_icc_iar1_el1();
+        if irq == IrqId::new(platform::UART_IRQ) {
+            send_kick_mask(handle_uart_rx(cpu, None), cpu);
+        }
         lifecycle::acknowledge(irq);
         if irq == IrqId::new(0) {
-            if cpu == linux_restart::SECONDARY {
-                linux_restart::start_secondary(frame);
-            } else if linux_restart::pending() {
+            #[cfg(feature = "rk3588")]
+            if cpu == linux_cpu::BSP && linux_restart::pending() {
                 linux_restart::restart(frame);
+                return;
             }
+            linux_cpu::start_if_ready(cpu, frame);
         }
         return;
     }
@@ -1022,7 +1066,8 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     }
 
     let vm_id = VmId::new(PCPU_VM_ID[cpu].load(Ordering::Acquire) as u16);
-    let vcpu_idx = PCPU_VCPU_IDX[cpu].load(Ordering::Acquire);
+    // The boot profile pins Linux to CPUs 0 and 1. Each managed slot has one vCPU.
+    let vcpu_idx = if vm_id == linux_cpu::VM { cpu } else { 0 };
     if vm_id.as_u16() == 0 {
         halt_forever();
     }
@@ -1036,10 +1081,10 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             }
 
             #[cfg(feature = "rk3588")]
-            if vm_id == linux_restart::VM && linux_restart::pending() {
+            if vm_id == linux_cpu::VM && linux_restart::pending() {
                 lifecycle::acknowledge(irq);
-                if cpu == linux_restart::SECONDARY {
-                    linux_restart::park_secondary(frame);
+                if cpu == linux_cpu::SECONDARY {
+                    linux_cpu::park(cpu, frame);
                 } else {
                     linux_restart::restart(frame);
                 }
@@ -1061,51 +1106,7 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             let mut kick_mask = 0u32;
 
             if irq == IrqId::new(platform::UART_IRQ) {
-                let mut rx_buf = [0u8; 64];
-                let mut rx_len = 0usize;
-                while rx_len < rx_buf.len() {
-                    let Some(b) = console::try_getc_physical() else {
-                        break;
-                    };
-                    rx_buf[rx_len] = b;
-                    rx_len += 1;
-                }
-
-                for &b in &rx_buf[..rx_len] {
-                    let mut guard = HYPERVISOR_STATE.lock();
-                    if let Some(state) = guard.as_mut() {
-                        if lifecycle::serial_byte(state, b) {
-                            continue;
-                        }
-                        if b == 0x1D {
-                            lifecycle::focus_next(state);
-                            continue;
-                        }
-                        let target_vm = lifecycle::focus_vm_id(console::focused_vm());
-                        if let Some(vm) = state.partitions.get_mut(target_vm) {
-                            if let Some(pl011) = vm.vdev_bus.pl011_mut() {
-                                pl011.push_rx_bytes(&[b]);
-                            }
-                            let uart_irq = state.uart_irq;
-                            let asserted = vm
-                                .vdev_bus
-                                .pl011_mut()
-                                .is_some_and(|pl011| pl011.is_irq_asserted());
-                            if asserted {
-                                vm.vgic.inject_irq(VcpuId::BSP, uart_irq, None);
-                                let target_vcpu = vm.vgic.spi_target(uart_irq);
-                                if target_vm == vm_id && target_vcpu == vcpu_id {
-                                    let mut hw_lrs = hardware_lrs(cpu);
-                                    vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
-                                } else if let Some(v) = vm.vcpus.get(target_vcpu.as_usize()) {
-                                    if v.is_runnable() {
-                                        kick_mask |= 1u32 << v.pcpu_id;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                kick_mask = handle_uart_rx(cpu, Some((vm_id, vcpu_id)));
             } else {
                 let mut guard = HYPERVISOR_STATE.lock();
                 if let Some(state) = guard.as_mut() {
@@ -1119,18 +1120,19 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
                     if irq == IrqId::new(0) {
                         vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
                         vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
-                    } else if irq == taichu_arch::timer::timer_irq::EL1_VIRT {
+                    } else if irq == timer_irq::EL1_VIRT {
                         vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
                         if vm.vgic.is_enabled(vcpu_id, irq) {
                             vm.vgic.inject_irq(vcpu_id, irq, Some(irq));
                             vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
                             deactivate_phys = false;
                         } else {
-                            // SAFETY: Masking guest virtual timer prevents an unenabled timer IRQ storm.
-                            unsafe {
-                                write_cntv_ctl_el0(read_cntv_ctl_el0() | ctl::IMASK);
-                            }
-                            deactivate_phys = true;
+                            // Linux can arm CNTV before enabling its PPI on CPU_ON.
+                            // Mask delivery at the physical GIC so the level can
+                            // reassert without a guest write to CNTV_CTL_EL0.
+                            // SAFETY: This CPU owns the acknowledged timer PPI.
+                            unsafe { platform::gic().disable_irq(cpu, irq) };
+                            state.deferred_timer_ppis |= 1 << cpu;
                         }
                     } else if irq == maint_irq {
                         vm.vgic.handle_maintenance_irq(vcpu_id, &mut hw_lrs);
@@ -1176,7 +1178,6 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     }
 
     let mut kick_mask = 0u32;
-    let mut cpu_on_target: Option<usize> = None;
     let mut fault_diag: Option<(taichu_core::FaultReason, u64, u64, u64, [u8; 32], usize)> = None;
     let mut shutdown_vm_name: Option<([u8; 32], usize)> = None;
     let mut reset_requested = false;
@@ -1215,6 +1216,15 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
         if rtos_timer::reserved(cpu) {
             rtos_timer::configure(&vm.vgic);
         }
+        if state.deferred_timer_ppis != 0 && ec == ExceptionClass::DataAbortLowerEl {
+            // GICR writes may target a different vCPU. Re-enable only the
+            // pinned CPUs whose virtual PPI is enabled in this partition.
+            for target in &vm.vcpus {
+                if vm.vgic.is_enabled(target.id, timer_irq::EL1_VIRT) {
+                    resume_timer_ppi(&mut state.deferred_timer_ppis, target.pcpu_id as usize);
+                }
+            }
+        }
         let mut hw_lrs = hardware_lrs(cpu);
         vm.vgic.sync_from_lrs(vcpu_id, &mut hw_lrs);
         vm.vgic.sync_to_lrs(vcpu_id, &mut hw_lrs);
@@ -1223,13 +1233,8 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
             TrapOutcome::Resume | TrapOutcome::AdvanceAndResume | TrapOutcome::Yield | TrapOutcome::Block => {}
             TrapOutcome::PsciCpuOn { target_vcpu, .. } => {
                 if let Some(v) = vm.vcpus.get(target_vcpu.as_usize()) {
-                    let target_pcpu = v.pcpu_id as usize;
-                    // QEMU's CPU_ON entry reads this mailbox. RK3588 publishes the
-                    // VMID locally only after its parked CPU has installed the context.
-                    #[cfg(not(feature = "rk3588"))]
-                    PCPU_VM_ID[target_pcpu].store(vm_id.as_usize(), Ordering::Release);
-                    PCPU_VCPU_IDX[target_pcpu].store(target_vcpu.as_usize(), Ordering::Release);
-                    cpu_on_target = Some(target_pcpu);
+                    // The target is either starting EL2 or parked there after CPU_OFF.
+                    kick_mask |= 1u32 << v.pcpu_id;
                 }
             }
             TrapOutcome::ShutdownVm => {
@@ -1261,18 +1266,10 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     }
 
     #[cfg(feature = "rk3588")]
-    if vm_id == linux_restart::VM {
+    if vm_id == linux_cpu::VM {
         console::flush_linux_tx();
     }
     send_kick_mask(kick_mask, cpu);
-
-    if let Some(target_pcpu) = cpu_on_target {
-        #[cfg(feature = "rk3588")]
-        linux_restart::cpu_on();
-        #[cfg(not(feature = "rk3588"))]
-        start_physical_cpu(target_pcpu);
-        let _ = target_pcpu;
-    }
 
     if lifecycle::managed(cpu)
         && (shutdown_vm_name.is_some() || reset_requested || fault_diag.is_some() || vcpu_off)
@@ -1300,7 +1297,7 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
 
     if reset_requested {
         #[cfg(feature = "rk3588")]
-        if vm_id == linux_restart::VM {
+        if vm_id == linux_cpu::VM {
             linux_restart::request(cpu, frame);
             return;
         }
@@ -1327,11 +1324,6 @@ fn el2_trap_handler(frame: &mut TrapFrame, source: ExceptionSource) {
     }
 
     if vcpu_off {
-        #[cfg(feature = "rk3588")]
-        if cpu == linux_restart::SECONDARY {
-            linux_restart::park_secondary(frame);
-            return;
-        }
-        halt_forever();
+        linux_cpu::park(cpu, frame);
     }
 }

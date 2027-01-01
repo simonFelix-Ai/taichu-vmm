@@ -18,6 +18,10 @@ if [[ -n "${THREADX_SRC_DIR:-}" ]]; then
 else
     source_dir="$cache_dir/threadx-$version"
     if [[ ! -f "$source_dir/common/inc/tx_api.h" ]]; then
+        if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+            echo "Offline mode requires cached $source_dir or THREADX_SRC_DIR" >&2
+            exit 1
+        fi
         git clone --quiet --depth 1 --branch "$version" \
             https://github.com/eclipse-threadx/threadx.git "$build_dir/src"
         if [[ "$(git -C "$build_dir/src" rev-parse HEAD)" != "$revision" ]]; then

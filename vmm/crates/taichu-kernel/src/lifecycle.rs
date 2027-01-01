@@ -356,6 +356,9 @@ pub fn unload(cpu: usize, frame: &mut TrapFrame) {
             unsafe { crate::platform::quiesce_can(cpu) };
         }
         retire_guest(cpu, id);
+        // A slot may exit with an expired timer before enabling its virtual PPI.
+        // The next guest must inherit the normal, unmasked physical interrupt.
+        crate::resume_timer_ppi(&mut state.deferred_timer_ppis, cpu);
         // SAFETY: The only CPU has retired the VMID and the runtime lock prevents
         // re-entry. The optional PIO device is stopped and no DMA devices are assigned.
         unsafe {

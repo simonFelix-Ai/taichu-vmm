@@ -10,8 +10,8 @@ use taichu_config::boot::{
     CAN1_BASE, CAN1_IRQ, MODEL_INITRD_CAPACITY, MODEL_RAM_BASE, MODEL_RAM_SIZE,
 };
 use taichu_config::{
-    atk_dlrk3588_preset, encode_h1cfg, qemu_dual_os_preset, validate_config,
-    HyperSystemConfig, MemoryRegion, SysRegAcl, VmOsImages,
+    encode_h1cfg, presets::rk3588_dual_os_preset, qemu_dual_os_preset, validate_config,
+    HyperSystemConfig, MemoryRegion, VmOsImages,
 };
 
 // EL2 must be able to restore every byte of each Linux payload. A file that
@@ -36,7 +36,7 @@ fn validate_linux_payloads(images: &VmOsImages, directory: &Path) {
 }
 
 fn build_rk3588_config(dual_os: bool) -> HyperSystemConfig {
-    let mut cfg = atk_dlrk3588_preset();
+    let mut cfg = rk3588_dual_os_preset();
     if dual_os {
         if std::env::var_os("CARGO_FEATURE_RK3588_QUAL").is_some() {
             cfg.boot_metadata.load_path = "taichu-rk3588-qual.img".into();
@@ -55,6 +55,20 @@ fn build_rk3588_config(dual_os: bool) -> HyperSystemConfig {
                 cfg.boot_metadata.load_path = "taichu-rk3588-workloads.img".into();
                 cfg.platform.ram_regions.push(ram.clone());
                 cfg.vms[0].memory.push(ram);
+                // Linux model RAM covers both default virtual PCI windows.
+                // Place the ECAM and IVSHMEM doorbells immediately above it.
+                let ecam = MODEL_RAM_BASE + MODEL_RAM_SIZE;
+                let size = taichu_config::HardwarePlatform::DEFAULT_ECAM_SIZE;
+                cfg.platform.pci_ranges.push(taichu_config::PciHostRange {
+                    bus_start: 0,
+                    bus_end: 15,
+                    cfg_base: ecam,
+                    cfg_size: size,
+                    apb_base: 0,
+                    apb_size: 0,
+                    bar_spaces: vec![MemoryRegion::mmio("ivshmem-bar0", ecam + size, 0x1000)],
+                    bridge_bdfs: Vec::new(),
+                });
                 let images = &mut cfg.vms[0].os_images;
                 images.ramdisk_load_pa = MODEL_RAM_BASE;
                 images.ramdisk_entry_ipa = MODEL_RAM_BASE;
@@ -97,7 +111,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TAICHU_RK3588_QUAL_PAYLOAD_DIR");
 
     let dual_os = std::env::var_os("CARGO_FEATURE_DUAL_OS").is_some();
-    let mut cfg = if std::env::var_os("CARGO_FEATURE_RK3588").is_some() {
+    let cfg = if std::env::var_os("CARGO_FEATURE_RK3588").is_some() {
         build_rk3588_config(dual_os)
     } else if dual_os {
         qemu_dual_os_preset()
@@ -114,14 +128,6 @@ fn main() {
         }
         cfg
     };
-    cfg.default_sys_reg_acl.push(SysRegAcl {
-        name: "VIRT_SYSCFG_CTL".into(),
-        reg_addr: 0x0906_0000,
-        write_mask: 0x0000_FFFF,
-        set_only_mask: 0,
-        clear_only_mask: 0,
-        cache_value: 0,
-    });
     let report = validate_config(&cfg);
     assert!(
         report.valid,

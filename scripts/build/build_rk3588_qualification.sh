@@ -14,6 +14,10 @@ TAICHU_RK3588_QUALIFY=1 scripts/build/prepare_dual_os_images.sh
 version=0.19.05
 archive="$output/stress-ng-$version.tar.gz"
 if [[ ! -s "$archive" ]]; then
+    if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+        echo "Offline mode requires cached $archive" >&2
+        exit 1
+    fi
     curl -fLsS --retry 2 --connect-timeout 10 --max-time 120 \
         "https://codeload.github.com/stress-ng/stress-ng/tar.gz/refs/tags/V$version" -o "$archive.tmp"
     mv "$archive.tmp" "$archive"

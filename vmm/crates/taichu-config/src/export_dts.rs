@@ -375,15 +375,11 @@ pub fn render_vm_dts(cfg: &HyperSystemConfig, vm: &VmConfig) -> String {
     }
     let _ = writeln!(out, "\t}};\n");
 
-    // /memory
+    // /memory describes the guest's address space, including remapped RAM.
     if !vm.memory.is_empty() {
         let _ = writeln!(out, "\tmemory {{");
         let _ = writeln!(out, "\t\tdevice_type = \"memory\";");
-        let _ = writeln!(
-            out,
-            "\t\treg = <{}>;",
-            fmt_reg_pairs(&vm.memory, !vm.one_to_one_map)
-        );
+        let _ = writeln!(out, "\t\treg = <{}>;", fmt_reg_pairs(&vm.memory, true));
         let _ = writeln!(out, "\t}};\n");
     }
 
@@ -453,6 +449,10 @@ pub fn render_vm_dts(cfg: &HyperSystemConfig, vm: &VmConfig) -> String {
         let _ = writeln!(out, "\t\t\t#address-cells = <2>;");
         let _ = writeln!(out, "\t\t\t#size-cells = <2>;");
         let mut used_nodes = BTreeSet::<String>::new();
+        if !vm.pci_devices.is_empty() {
+            // The legacy PCI endpoint list below requires this exact node name.
+            used_nodes.insert("pcie".into());
+        }
         for (dev_idx, dev) in vm.passthrough_devices.iter().enumerate() {
             let mut node = sanitize_node_name(&dev.name, "dev", dev_idx);
             if !used_nodes.insert(node.clone()) {
@@ -478,11 +478,20 @@ pub fn render_vm_dts(cfg: &HyperSystemConfig, vm: &VmConfig) -> String {
                 );
             }
             if !dev.mmio_regions.is_empty() {
+                // vmk_config.c consumes the host resources in reg. For remapped
+                // devices, give the guest addresses in the same region order.
                 let _ = writeln!(
                     out,
                     "\t\t\t\treg = <{}>;",
                     fmt_reg_pairs(&dev.mmio_regions, false)
                 );
+                if dev.mmio_regions.iter().any(|r| r.guest_ipa != r.host_pa) {
+                    let _ = writeln!(
+                        out,
+                        "\t\t\t\ttaichu,guest-reg = <{}>;",
+                        fmt_reg_pairs(&dev.mmio_regions, true)
+                    );
+                }
             }
             if !dev.irqs.is_empty() {
                 let irq_cells: Vec<String> = dev

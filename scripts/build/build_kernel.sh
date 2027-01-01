@@ -71,7 +71,10 @@ if [[ -z "${OBJCOPY_BIN}" ]]; then
 fi
 
 cd "${TAICHU_DIR}"
-cargo build --release --manifest-path vmm/crates/taichu-kernel/Cargo.toml \
+if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+    export CARGO_NET_OFFLINE=true
+fi
+cargo build --locked --release --manifest-path vmm/crates/taichu-kernel/Cargo.toml \
     --target "${TARGET}" --target-dir "${TARGET_DIR}" "${FEATURE_ARGS[@]}"
 RELEASE_DIR="${TARGET_DIR}/${TARGET}/release"
 "${OBJCOPY_BIN}" -O binary \

@@ -305,12 +305,10 @@ pub fn apply_scenario(scenario_id: &str, board_id: &str) -> Result<HyperSystemCo
     ));
 
     if let Some((ch_name, size, bdf)) = bp.ivshmem {
-        let shm_pa = alloc_ram_chunk(&mut free_ram, size, size)
-            .ok_or_else(|| ConfigError::Serialization("insufficient RAM for IVSHMEM".into()))?;
-        cfg.ivshmem_channels.push(IvshmemChannelConfig {
+        let mut channel = IvshmemChannelConfig {
             name: ch_name.to_string(),
-            phys_addr: shm_pa.0,
-            size: shm_pa.1,
+            phys_addr: 0,
+            size,
             peers: vec![
                 IvshmemPeer {
                     vm_name: bp.vm0.name.to_string(),
@@ -321,7 +319,10 @@ pub fn apply_scenario(scenario_id: &str, board_id: &str) -> Result<HyperSystemCo
                     bdf: bdf.to_string(),
                 },
             ],
-        });
+        };
+        channel.phys_addr = find_aligned_span(&free_ram, size, channel.bar2_alignment())
+            .ok_or_else(|| ConfigError::Serialization("insufficient RAM for IVSHMEM".into()))?;
+        cfg.ivshmem_channels.push(channel);
     }
 
     Ok(cfg)
@@ -470,37 +471,29 @@ pub(crate) fn subtract_span(spans: &mut Vec<(u64, u64)>, cut_start: u64, cut_end
     *spans = next;
 }
 
+/// Find a fitting span without relaxing the caller's alignment requirement.
+pub(crate) fn find_aligned_span(free: &[(u64, u64)], size: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    free.iter().find_map(|&(start, end)| {
+        let aligned = start.checked_add(align - 1)? & !(align - 1);
+        (aligned.checked_add(size)? <= end).then_some(aligned)
+    })
+}
+
 fn alloc_ram_chunk(
     free: &mut Vec<(u64, u64)>,
     preferred_size: u64,
     min_size: u64,
 ) -> Option<(u64, u64)> {
     const ALIGN_2M: u64 = 0x0020_0000;
-    for target_size in [preferred_size, min_size] {
-        for idx in 0..free.len() {
-            let (s, e) = free[idx];
-            let Some(aligned_s) = s.checked_add(ALIGN_2M - 1).map(|v| v & !(ALIGN_2M - 1)) else {
-                continue;
-            };
-            if aligned_s < e && (e - aligned_s) >= target_size {
-                let end = aligned_s.checked_add(target_size)?;
-                subtract_span(free, aligned_s, end);
-                return Some((aligned_s, target_size));
-            }
-        }
-    }
-    for idx in 0..free.len() {
-        let (s, e) = free[idx];
-        let Some(aligned_s) = s
-            .checked_add(PAGE_SIZE_4K - 1)
-            .map(|v| v & !(PAGE_SIZE_4K - 1))
-        else {
-            continue;
-        };
-        if aligned_s < e && (e - aligned_s) >= min_size {
-            let end = aligned_s.checked_add(min_size)?;
-            subtract_span(free, aligned_s, end);
-            return Some((aligned_s, min_size));
+    for (size, alignment) in [
+        (preferred_size, ALIGN_2M),
+        (min_size, ALIGN_2M),
+        (min_size, PAGE_SIZE_4K),
+    ] {
+        if let Some(start) = find_aligned_span(free, size, alignment) {
+            subtract_span(free, start, start + size);
+            return Some((start, size));
         }
     }
     None

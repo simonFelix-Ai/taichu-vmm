@@ -318,9 +318,9 @@ impl<B: NetBackend> VirtioNetDevice<B> {
         self.process_tx_batch(tx_vq, mem, usize::MAX)
     }
 
-    /// Delivers up to `max_packets` queued RX Ethernet frames from `backend` into guest
-    /// buffers in `rx_vq`, prepending a `VirtioNetHdr` (`num_buffers = 1`) with zero per-packet
-    /// heap allocations and direct single-copy guest memory writes when supported by `backend`.
+    /// Processes up to `max_packets` queued RX frames, including drops. Returns the number
+    /// delivered to guest buffers with a `VirtioNetHdr` (`num_buffers = 1`). Uses direct
+    /// single-copy guest memory writes when supported by `backend`.
     #[inline]
     pub fn process_rx_batch(
         &mut self,
@@ -342,7 +342,7 @@ impl<B: NetBackend> VirtioNetDevice<B> {
         }
         .to_bytes();
 
-        while count < max_packets {
+        for _ in 0..max_packets {
             if let Some(frame) = backend.peek_rx_frame() {
                 let frame_len = frame.len();
                 let Some(total_needed) = frame_len.checked_add(VIRTIO_NET_HDR_LEN) else {
@@ -443,7 +443,9 @@ impl<B: NetBackend> VirtioNetDevice<B> {
         self.process_rx_batch(rx_vq, mem, usize::MAX)
     }
 
-    /// Processes a batch of both TX and RX packets in one pass, returning `(tx_count, rx_count)`.
+    /// Applies `max_packets` separately to TX and RX. Returns TX chains consumed
+    /// and RX frames delivered. Drops use the budget and can advance the RX
+    /// used ring even when the returned RX count is zero.
     #[inline]
     pub fn process_available_batch(
         &mut self,
@@ -463,6 +465,69 @@ mod tests {
     use super::*;
     use crate::virtqueue::{VringDesc, VRING_DESC_F_WRITE};
     use taichu_arch::GuestPhysAddr;
+
+    struct NoPeek(RingNetBackend);
+
+    impl NetBackend for NoPeek {
+        fn mac_addr(&self) -> [u8; 6] {
+            self.0.mac_addr()
+        }
+
+        fn send_frame(&mut self, frame: &[u8]) -> Result<(), NetError> {
+            self.0.send_frame(frame)
+        }
+
+        fn recv_frame(&mut self) -> Option<Vec<u8>> {
+            self.0.recv_frame()
+        }
+    }
+
+    fn check_rx_budget(backend: impl NetBackend) {
+        let mut mem = GuestMemoryMap::new();
+        let gpa = GuestPhysAddr::new;
+        mem.add_region(gpa(0x1000), 0x5000).unwrap();
+        let mut rx = SplitVirtqueue::new(&mem, 8, gpa(0x1000), gpa(0x2000), gpa(0x3000)).unwrap();
+        // First buffer is too small for its frame, the second one fits.
+        for i in 0..2 {
+            VringDesc {
+                addr: gpa(0x4000 + 0x1000 * i),
+                len: 1024,
+                flags: VRING_DESC_F_WRITE,
+                next: 0,
+            }
+            .write_to(&mut mem, gpa(0x1000 + 16 * i))
+            .unwrap();
+            mem.write_u16_le(gpa(0x2004 + 2 * i), i as u16).unwrap();
+        }
+        mem.write_u16_le(gpa(0x2002), 2).unwrap();
+        let mut net = VirtioNetDevice::new(backend);
+        assert_eq!(net.process_rx_batch(&mut rx, &mut mem, 0), Ok(0));
+        assert_eq!(rx.pending_avail(&mem), Ok(2));
+        assert_eq!(net.process_rx_batch(&mut rx, &mut mem, 1), Ok(0));
+        assert_eq!(rx.pending_avail(&mem), Ok(1));
+        assert_eq!(net.stats.dropped, 1);
+        assert_eq!(net.process_rx_batch(&mut rx, &mut mem, 1), Ok(1));
+        assert_eq!(rx.pending_avail(&mem), Ok(0));
+        assert_eq!(net.stats.rx_bytes, 64);
+        assert_eq!(net.stats.dropped, 1);
+    }
+
+    fn rx_frames() -> RingNetBackend {
+        let mut backend = RingNetBackend::new([0; 6], false, 2);
+        backend.push_rx_frame(vec![0; 1500]).unwrap();
+        backend.push_rx_frame(vec![0; 64]).unwrap();
+        backend
+    }
+
+    #[test]
+    fn dropped_frames_consume_rx_budget_with_peek() {
+        check_rx_budget(rx_frames());
+    }
+
+    #[test]
+    fn dropped_frames_consume_rx_budget_without_peek() {
+        check_rx_budget(NoPeek(rx_frames()));
+    }
 
     #[test]
     fn virtio_net_loopback_tx_rx_end_to_end() {

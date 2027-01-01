@@ -252,6 +252,45 @@ fn vsyscfg_rockchip_hiword_write_enable_and_set_clear_only_semantics() {
 }
 
 #[test]
+fn ivshmem_bar2_preserves_high_addresses_across_probe_and_restore() {
+    const BAR2: u64 = 0x1_0018;
+    const BAR3: u64 = BAR2 + 4;
+    let mut bus = Vpci::new(Vpci::DEFAULT_ECAM_BASE, Vpci::DEFAULT_ECAM_SIZE);
+    bus.add_function(VpciFunction::ivshmem(
+        0x0010,
+        0xb100_0000,
+        0x12_9020_0000,
+        0x20_0000,
+    ));
+    let low = bus.read(BAR2, 4).unwrap();
+    let high = bus.read(BAR3, 4).unwrap();
+    assert_eq!(low, 0x9020_000c); // prefetchable, 64-bit memory
+    assert_eq!(high, 0x12);
+    bus.write(BAR2, 4, u32::MAX as u64).unwrap();
+    bus.write(BAR3, 4, u32::MAX as u64).unwrap();
+    assert_eq!(bus.read(BAR2, 4), Ok(0xffe0_000c));
+    assert_eq!(bus.read(BAR3, 4), Ok(0xffff_ffff));
+    bus.write(BAR2, 4, low).unwrap();
+    bus.write(BAR3, 4, high).unwrap();
+    assert_eq!(bus.read(BAR2, 4), Ok(low));
+    assert_eq!(bus.read(BAR3, 4), Ok(high));
+    bus.write(BAR3, 1, 0x21).unwrap();
+    assert_eq!(bus.read(BAR3, 4), Ok(0x21));
+    assert_eq!(bus.read(BAR2, 4), Ok(low));
+
+    // Existing low-address guests keep their original 32-bit BAR encoding.
+    bus.add_function(VpciFunction::ivshmem(
+        0x0020,
+        0xb100_1000,
+        0x9000_0000,
+        0x20_0000,
+    ));
+    assert_eq!(bus.read(0x2_0018, 4), Ok(0x9000_0008));
+    bus.write(0x2_001c, 4, u32::MAX as u64).unwrap();
+    assert_eq!(bus.read(0x2_001c, 4), Ok(0));
+}
+
+#[test]
 fn vpci_ecam_alignment_and_bdf_bounds() {
     let mut vpci = Vpci::new(Vpci::DEFAULT_ECAM_BASE, Vpci::DEFAULT_ECAM_SIZE);
     vpci.add_function(VpciFunction::ivshmem(
@@ -334,6 +373,63 @@ fn ivshmem_peer_vector_bounds_and_virtio_queue_sel_isolation() {
     // Invalid queue notify ignored.
     trap.write(0x050, 4, 7).unwrap();
     assert!(trap.take_kicks().is_empty());
+}
+
+#[test]
+fn virtio_reset_forgets_queued_work_and_allows_fresh_negotiation() {
+    let mut trap = VirtioMmioTrap::new(
+        "virtio-net0",
+        VmId::new(1),
+        GuestPhysAddr::new(0x0A00_0000),
+        IrqId(72),
+        VirtioDeviceKind::Net,
+    );
+    trap.write(0x014, 4, 1).unwrap(); // DeviceFeaturesSel
+    trap.write(0x024, 4, 1).unwrap(); // DriverFeaturesSel
+    trap.write(0x020, 4, 1).unwrap();
+    for queue in 0..=1 {
+        trap.write(0x030, 4, queue).unwrap();
+        trap.write(0x038, 4, 8).unwrap();
+        for offset in [0x080, 0x090, 0x0a0] {
+            trap.write(offset, 4, 0x1000 * (offset + queue)).unwrap();
+            trap.write(offset + 4, 4, 1).unwrap();
+        }
+        trap.write(0x044, 4, 1).unwrap();
+    }
+    trap.write(0x070, 4, 15).unwrap(); // DRIVER_OK
+    trap.write(0x050, 4, 1).unwrap();
+    trap.raise_used_buffer_irq();
+    assert_eq!(trap.pending_kicks.len(), 1);
+
+    trap.write(0x070, 4, 0).unwrap(); // Device reset
+    assert!(trap.take_kicks().is_empty());
+    assert_eq!(trap.read(0x060, 4), Ok(0));
+    assert_eq!(trap.read(0x070, 4), Ok(0));
+    assert_eq!(trap.read(0x010, 4), Ok(0));
+    assert_eq!(trap.driver_features_sel, 0);
+    assert_eq!(trap.driver_features, 0);
+    for queue in 0..=1 {
+        assert_eq!(trap.queue_addrs(queue), None);
+        assert_eq!(trap.queue_num[queue], 0);
+        assert_eq!(trap.queue_desc[queue], 0);
+        assert_eq!(trap.queue_driver[queue], 0);
+        assert_eq!(trap.queue_device[queue], 0);
+    }
+
+    // Selection is back at queue 0. Only the new notification reaches Dom0.
+    trap.write(0x038, 4, 16).unwrap();
+    trap.write(0x080, 4, 0x1000).unwrap();
+    trap.write(0x090, 4, 0x2000).unwrap();
+    trap.write(0x0a0, 4, 0x3000).unwrap();
+    trap.write(0x044, 4, 1).unwrap();
+    trap.write(0x070, 4, 15).unwrap();
+    trap.write(0x050, 4, 0).unwrap();
+    assert_eq!(trap.queue_addrs(0), Some((16, 0x1000, 0x2000, 0x3000)));
+    let kicks = trap.take_kicks();
+    assert_eq!(kicks.len(), 1);
+    assert_eq!(kicks[0].queue_index, 0);
+    assert_eq!(kicks[0].device_name, "virtio-net0");
+    assert_eq!(kicks[0].irq, IrqId(72));
 }
 
 #[test]

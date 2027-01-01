@@ -55,7 +55,7 @@ VMM SDK 提供编译、测试与仿真环境。Studio 宿主机试用程序通�
 | 客户 / 团队场景 | 推荐交付包 / 命令 | 宿主机前提条件 | 能力范围 |
 | --- | --- | --- | --- |
 | **评估客户 / 产线配置与导出** | `./scripts/package_offline.sh studio-bundle` 导出当前选中的 `taichu-studio-linux-<架构>` | 同架构 Linux，无需 Rust 或 Docker | 内嵌 Web UI、CLI、MCP、配置校验和导出 |
-| **客户验证 VMM 启动** | 在「构建与交付」页顶部选择运行形态，再到「镜像与打包」生成 VMM 运行评估包 | Bash、`qemu-system-aarch64` | 解压后运行 `./run_qemu.sh` 或 `./run_qemu_dual.sh` 验证预编译 VMM 与随包 Guest |
+| **客户验证 VMM 启动** | 在「构建与交付」页顶部选择运行形态，再到「镜像与打包」生成 VMM 运行评估包 | Bash、GNU `timeout`、`qemu-system-aarch64` | 解压后运行 `./run_qemu.sh` 或 `./run_qemu_dual.sh` 验证预编译 VMM 与随包 Guest |
 | **研发 / 测试 / 编译内核与 QEMU EL2 仿真（无外网）** | `./scripts/docker-env.sh load` 导入 `taichu-sdk` 离线镜像 | 仅需 Docker 或 Podman（断网 `--network none` 可用） | 完整工作空间测试、微基准、`taichu-kernel` 交叉编译与 QEMU EL2 仿真 |
 | **开发者离线重编译** | `./scripts/package_offline.sh source-bundle` | Docker 或 Podman SDK | 导出 VMM 源码和 Cargo vendor 依赖 |
 
@@ -145,11 +145,15 @@ QEMU 评估包使用内核编译时嵌入的配置。物理板卡部署需要目
 | 交付文件 | 内容与格式 | 下游消费方与使用方法 |
 | --- | --- | --- |
 | `config.json` | 规范化的 `HyperSystemConfig` JSON | 纳入客户 Git 配置库做版本追溯；下次可直接导入 Studio 微调 |
-| `taichu.h1cfg` | 16B 小端魔数/CRC32 校验头 + 紧凑二进制负载（`flags = 0x0002`） | 由 EL2 内核编译期嵌入或运行期加载（零 `serde`、零 JSON 解析开销） |
+| `taichu.h1cfg` | 16B 小端魔数/CRC32 校验头 + 紧凑二进制负载（`flags = 0x0002`） | 默认 EL2 内核只读取编译期嵌入的配置。定制配置的集成方式见第 5.2 节 |
 | `system.dts` & `<vm>.dts` | Hypervisor 系统设备树与各 VM 客户机设备树源码 | 供内核/RTOS 团队审查内存划分、中断路由、IVSHMEM 节点 |
 | `system.dtb` | 由 `dtc` 编译生成的二进制 Flattened Device Tree | 在未安装 `dtc` 时不会生成此文件；供 Bootloader（U-Boot）或 QEMU 检验 |
 | `run_qemu.sh` | 可执行（`0755`）QEMU 启动参考脚本 | 供开发与 QA 团队在 `qemu-virt` 上快速启动验证 |
 | `DEPLOYMENT_MANIFEST.json` | 交付清单（板卡、校验状态、SHA256 / CRC32、文件列表） | 供产线烧录系统与安全合规审计核对文件完整性 |
+
+`qemu-virt` 与 `atk-dlrk3588` 是通用编辑模板。若要复现标准内核的内嵌配置，请在支持启动预设的 Studio 中使用 `cli init -b`，按[用户指南第 8.1 节](USER_GUIDE.md)选用 `qemu-smoke`、`qemu-dual` 或 `rk3588-dual`。最后一项用于 RK3588 实板。
+
+QEMU 脚本以脚本所在目录为基准。运行前放入匹配的 `taichu-kernel` ELF。默认 `qemu-virt` 与 `qemu-smoke` 使用 `nand_flash.img`。`qemu-dual` 须配套 `--dual-os` 内核和 `guest-images/` 双系统镜像。脚本将外部配置放在 `0x40f00000` 供定制内核使用。QEMU 启动成功本身不能证明修改过的配置已经生效，可用实际内核提取的 `boot.h1cfg` 与导出文件逐字节核对。
 
 ---
 

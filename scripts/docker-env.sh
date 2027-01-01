@@ -61,7 +61,7 @@ Run and save commands build missing local images first. The initial build may ne
   TAICHU_GUEST_BUILDER_IMAGE   Guest 构建镜像名 (默认: taichu-guest-builder:latest)
   UBUNTU_MIRROR                可选 Ubuntu 软件源域名 / Optional Ubuntu package mirror
   HOST / PORT                  Studio 发布地址与端口 (默认: 127.0.0.1:8080)
-  TAICHU_OFFLINE               设为 1 强制 --network none + CARGO_NET_OFFLINE=true
+  TAICHU_OFFLINE               设为 1 禁止自动构建缺失镜像和下载依赖，容器使用 --network none
 
 无外网交付典型流程 / Air-Gapped Workflow:
   [在线构建机 / Online Host]
@@ -132,6 +132,10 @@ ensure_image() {
     local engine="$1" target="$2" image="$3"
     if "${engine}" image inspect "${image}" >/dev/null 2>&1; then
         return 0
+    fi
+    if [[ "${TAICHU_OFFLINE}" == "1" ]]; then
+        echo "[docker-env] Offline mode requires a local '${image}' image. Load it or build it in advance." >&2
+        return 1
     fi
 
     # Keep stdout available for commands that stream data (e.g. tar).
@@ -269,6 +273,9 @@ run_in_sdk() {
     if [[ "${offline_mode}" == "1" ]]; then
         net_flags=(--network none -e CARGO_NET_OFFLINE=true)
     fi
+    if [[ "${TAICHU_OFFLINE}" == "1" ]]; then
+        net_flags+=(-e TAICHU_OFFLINE=1)
+    fi
 
     ensure_image "${engine}" sdk "${TAICHU_IMAGE}"
     exec "${engine}" run --rm --init --pull=never \
@@ -287,10 +294,10 @@ cmd_test() {
     run_in_sdk "${offline}" /bin/bash -c '
         set -euo pipefail
         cargo fmt --all -- --check
-        cargo test --workspace --offline
-        cargo clippy --workspace --all-targets --offline -- -D warnings
-        cargo check --manifest-path vmm/crates/taichu-config/Cargo.toml --no-default-features --offline
-        cargo check -p taichu-core --target aarch64-unknown-none-softfloat --offline
+        cargo test --locked --workspace --offline
+        cargo clippy --locked --workspace --all-targets --offline -- -D warnings
+        cargo check --locked --manifest-path vmm/crates/taichu-config/Cargo.toml --no-default-features --offline
+        cargo check --locked -p taichu-core --target aarch64-unknown-none-softfloat --offline
     '
 }
 
@@ -340,11 +347,16 @@ run_guest_builder() {
     engine_user_flags "${engine}"
     tty_flags
 
+    local net_flags=()
+    if [[ "${TAICHU_OFFLINE}" == "1" ]]; then
+        net_flags=(--network none -e CARGO_NET_OFFLINE=true -e TAICHU_OFFLINE=1)
+    fi
     ensure_image "${engine}" guest-builder "${TAICHU_GUEST_BUILDER_IMAGE}"
     echo "[docker-env] Preparing guest artifacts in '${TAICHU_GUEST_BUILDER_IMAGE}'..."
     "${engine}" run --rm --init --pull=never \
         "${TTY_FLAGS[@]}" \
         "${RUN_USER_FLAGS[@]}" \
+        "${net_flags[@]}" \
         -v "${TAICHU_DIR}:/workspace" \
         -w /workspace \
         "${TAICHU_GUEST_BUILDER_IMAGE}" \

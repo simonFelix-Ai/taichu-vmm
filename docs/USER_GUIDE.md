@@ -47,14 +47,15 @@
 3. **无外网客户机离线迁移（`save` / `load`）**：
    - 在有外网机器执行 `./scripts/docker-env.sh build && ./scripts/docker-env.sh save out/dist/taichu-sdk.tar.zst`（生成镜像压缩包及 `.sha256` 校验文件）。
    - 将压缩包拷贝至无外网目标机后执行 `./scripts/docker-env.sh load out/dist/taichu-sdk.tar.zst`，随后即可断网运行 `test` 和 `qemu`。离线源码包不含 Studio，请从 [GitHub Releases](https://github.com/simonFelix-Ai/taichu-vmm/releases) 下载对应架构的程序与同名 `.sha256` 文件，在下载目录执行 `sha256sum -c taichu-studio-linux-$(uname -m).sha256`，校验通过后将程序复制到工作区的 `out/bin/taichu-studio` 并赋予执行权限。
-4. **三种商业离线交付形态（[scripts/package_offline.sh](../scripts/package_offline.sh)）**：
+   - 严格断网运行前设置 `export TAICHU_OFFLINE=1`。Studio 启动器跳过联网检查，可回退到已验证的上一版。没有可用版本时需设置 `TAICHU_STUDIO_BIN` 或安装本地程序。SDK 与 Guest 构建容器禁用网络，缺少镜像时直接提示准备镜像。仅使用 `exec --offline` 或 `shell --offline` 会隔离运行容器的网络，仍允许首次自动构建镜像。显式的 `docker-env.sh build` 是单独的镜像准备步骤，可能需要联网。
+4. **离线交付形态（[scripts/package_offline.sh](../scripts/package_offline.sh)）**：
    - **VMM 运行评估包**（`./scripts/package_offline.sh vmm-bundle [--target qemu|qemu-dual|qemu-dual-src]`）：生成 AArch64 ELF、裸二进制、内嵌 `boot.h1cfg` 和启动验证脚本。默认 `qemu` 使用内嵌演示 Guest，解压后运行 `./run_qemu.sh`。双系统包额外携带 Linux、BusyBox、FreeRTOS 和两种启动模式的 DTB，解压后运行 `./run_qemu_dual.sh`。
      - `qemu-dual` 使用 `out/guest-images/`，缺少镜像时自动准备预制 Guest。
      - `qemu-dual-src` 使用 `out/guest-images-src/`，缺少镜像时在 SDK 内从源码构建 Linux、BusyBox 和 FreeRTOS。
      - 在 Studio 的「构建与交付」页顶部选择运行形态。同一选择用于「编译与测试」的内核编译、QEMU 验证和「镜像与打包」的 VMM 打包。首次准备 Guest 可能需要联网。解压运行评估包需要 Bash 和 `qemu-system-aarch64`。
-   - **开发者离线源码包**（`./scripts/package_offline.sh source-bundle`）：导出源码、Cargo vendor 依赖和离线 Cargo 配置，供离线重编译。
+   - **开发者离线源码包**（`./scripts/package_offline.sh source-bundle`）：导出源码、Cargo vendor 依赖和离线 Cargo 配置，供离线重编译。解压后在包根目录再次运行该命令，会复用包内的 `vendor/` 和离线配置，无需再启动 Docker。变更依赖时请先更新锁文件及对应的 vendor 内容，并用空 Cargo 缓存复验。源码目录中的 Python 字节码、构建目录、`node_modules`、`.env` 和日志不会打入包中。
    - **Studio 单文件**（`./scripts/package_offline.sh studio-bundle`）：将当前选中的程序复制到 `out/dist/taichu-studio-linux-<架构>`，可复制到同架构 Linux 直接执行。校验值写入 `SHA256SUMS.txt`，授权文件通过 `licenses` 子命令查看。内核另用 `vmm-bundle` 交付。
-   - **离线 Docker 镜像包**（`./scripts/package_offline.sh docker-bundle`）：导出完整 VMM SDK 镜像。
+   - **离线 Docker 镜像包**（`./scripts/package_offline.sh docker-bundle`）可导出完整 VMM SDK 镜像。默认先构建镜像。`TAICHU_OFFLINE=1` 时，`docker-bundle` 和 `all` 直接导出本地 `TAICHU_IMAGE`，请提前核对镜像版本。严格离线时，`prepare-guests --force` 使用已有缓存重新生成 Guest 文件。
 
 > **WSL / Linux Docker 凭证辅助提示**：若宿主机 `~/.docker/config.json` 中残留 Windows Docker Desktop 遗留字段 `"credsStore": "desktop.exe"`，原生 `docker build`/`run` 可能报错找不到凭证程序；Studio 构建与交付中心会自动隔离处理该问题，手动排查请参阅第 9.2 节 Q6。
 
@@ -131,6 +132,8 @@
    - `[EL1-GUEST] CNTVCT_EL0 + Vpci(0x1AF4:0x1110) + HVC(GET_VERSION/PUTCHAR/IVSHMEM) OK`（验证虚拟计时器、IVSHMEM vPCI 设备配置空间读取及 SMCCC Hypercall）
 5. **关机遥测汇总**：输出 `[TAICHU-EL2] VM Shutdown Telemetry Summary`（含 `Traps` 计数、`ivshmem_doorbells`、`frames_used`、堆分配统计与 `TelemetryRing` 记录数）以及 `[TAICHU-EL2] System shutdown complete`。
 
+非交互验证需要 GNU `timeout`。脚本同时检查启动标记、遥测、关机和 QEMU 退出状态。超时或外部终止均会失败，即使日志已经打印关机行。更新源码后请用 `--build` 重新编译，旧版单系统镜像可能在打印关机行后继续等待。单系统和双系统的超时分别由 `TAICHU_QEMU_TIMEOUT`（默认 15 秒）与 `TAICHU_QEMU_DUAL_TIMEOUT`（默认 60 秒）控制。
+
 ### 3.3 验证内存权限、页表位宽与设备边界
 
 启动主核在使用控制台锁前建立 EL2 恒等映射，各个次核复用同一张根表。`.text` 含启动入口和异常向量，权限为 RX。`.rodata` 和启动配置只读且不可执行。其余已映射 RAM 可读写且不可执行，外设寄存器使用 Device 属性并禁止执行。串口的 `WXN=1` 表示 EL2 已回读确认写权限隐含禁止执行。
@@ -147,7 +150,22 @@ cargo test --offline --locked -p taichu-config --test boot_policy
 
 第一项通过 QMP 读取物理内存，按 ELF 段边界检查所有 EL2 叶子描述符。它还会编译带 `qemu-ipa48` 特性的验证镜像，用 `-cpu max` 从 IPA `0x8050080000` 运行位于 PA `0x50080000` 的程序，并检查 Cortex-A53 在进入同一 Guest 前拒绝 48 位页表。该测试镜像在安装 Stage-2 后、进入 EL1 前用 `AT S12E1R` 检查大页拆分、取消映射、重新绑定和恢复。后两项覆盖页表回收顺序、部分失败、低内存拆块及物理资源准入。
 
-双系统镜像准备好后，运行 `./scripts/qemu/run_qemu_dual.sh --build` 验证 Linux 和 FreeRTOS 并行启动，再运行 `python3 scripts/qemu/test_guest_lifecycle.py --cycles 24`。第二条命令另起一个 QEMU 实例，在 Linux 双核运行期间轮换槽位 3 和 2，覆盖串口卸载、Guest 主动关机和连续发送启动与卸载命令。每次退出都检查槽位为空，最后由 Linux 关机。
+无需外部 Guest 镜像即可执行定时器回归。下面的命令在 SDK 中编译双系统内核，并运行两次独立的 EL1 测试。第一次让定时器先到期，再启用虚拟 GIC 的 PPI 27，验证取消定时器、两次本核启用和一次跨核启用，覆盖 Linux 热插拔上线时可能发生的先后顺序。第二次让槽位 2 在定时器中断延迟投递期间退出，通过 QMP 读回物理 GIC 的使能位，确认卸载后已恢复该中断。
+
+```bash
+./scripts/docker-env.sh exec --offline python3 -B scripts/qemu/test_timer_ppi.py --build
+```
+
+双系统镜像准备好后，可在具备上述工具的环境中运行以下检查。
+
+```bash
+./scripts/qemu/run_qemu_dual.sh --build
+python3 scripts/qemu/test_guest_lifecycle.py --cycles 24 --hotplug-cycles 8
+```
+
+第一条命令验证 Linux 和 FreeRTOS 并行启动。脚本检查前三次 FreeRTOS 心跳中的 tick 和队列计数是否递增，这只能证明启动初期取得进展。第二条命令另起一个 QEMU 实例，先让 Linux CPU 1 和 CPU 0 分别下线再上线，每核重复 8 次并从 sysfs 核对在线 CPU。此项需要支持 CPU 热插拔的 Linux 镜像，默认 `--hotplug-cycles 0` 跳过该项。随后轮换槽位 3 和 2，每个槽位各执行 24 轮，覆盖串口卸载、Guest 主动关机和连续发送启动与卸载命令。每次退出都检查槽位为空，最后由 Linux 关机。
+
+源码版 Linux 使用 `vmm/guests/linux/taichu_virt.config` 的 `CONFIG_HOTPLUG_CPU=y`。旧缓存中没有 `cpu*/online` 时，先执行 `./scripts/docker-env.sh qemu-dual-src --rebuild` 重建，再用 `TAICHU_GUEST_IMG_DIR="$PWD/out/guest-images-src" python3 scripts/qemu/test_guest_lifecycle.py --cycles 24 --hotplug-cycles 8` 验证源码版镜像。
 
 串口出现 `DMA assignment disabled` 表示内核拒绝分配 DMA 设备。目前没有建立 SMMU/IOMMU 硬件隔离域，CPU Stage-2 无法限制已有 DMA 主设备。板级配置里的 SMMU 节点和 Stream ID 只描述硬件。RK3588 验收与模型镜像仅允许指定 RTOS 使用 CAN1 的 PIO 页面和中断。详见[内存与设备边界](COMMERCIAL_ARCHITECTURE.md#33-dma-and-device-assignment)。
 
@@ -229,7 +247,7 @@ PORT=9090 ./scripts/start_studio.sh
 
 ### 5.2 实战演练：基于行业场景生成、修复与打包全套交付物
 
-在仓库根目录运行以下命令。SDK 容器会按需编译 CLI，生成的配置和部署文件保存在宿主机的 `out/config/` 下。
+在仓库根目录运行以下命令。`docker-env.sh cli` 使用宿主机的 Studio 二进制，生成的配置和部署文件保存在宿主机的 `out/config/` 下。工作区启动脚本调用 SDK 中的 `dtc`，直接执行独立程序则使用宿主机的 `dtc`。编译器不可用时，`bundle` 仍输出 DTS，请检查 `DEPLOYMENT_MANIFEST.json` 的 `dtb_included` 和 `dtb_error`。
 
 ```bash
 mkdir -p out/config
@@ -390,6 +408,14 @@ printf '%s\n' \
 | --- | --- | --- | --- | --- | --- | --- |
 | `qemu-virt` | `qemu` | `linux,dummy-virt` | 4× Cortex-A53 | `GicVersion::V3` | PL011 @ `0x0900_0000` (IRQ 33) | SMMUv3 (`0x0905_0000`)、2 VM (`dom0-linux` + `rtos-vm1`)、`ivshmem-ipc0` |
 | `atk-dlrk3588` | `rk3588`, `dlrk3588` | `rockchip,rk3588` | 4× Cortex-A55 + 4× Cortex-A76 | GICv3 | DW-8250 @ `0xfeb5_0000` (1.5 Mbaud) | 正点原子实板 RAM 启动 Linux + FreeRTOS |
+
+上述两个板卡 ID 对应通用编辑模板。核对内核内嵌配置时，使用 `preset_by_id` 或配套 Studio 的 `cli init -b` 选择下表的启动预设。预设包含对应的虚拟寄存器访问规则，生成的配置保留原板卡 ID。
+
+| 启动预设 | 板卡 ID | `scripts/build/build_kernel.sh` 参数 | `boot.h1cfg` 所在目录 |
+| --- | --- | --- | --- |
+| `qemu-smoke` | `qemu-virt` | 无 | `out/cargo/aarch64-unknown-none-softfloat/release/` |
+| `qemu-dual` | `qemu-virt` | `--dual-os` | `out/kernel-dual/aarch64-unknown-none-softfloat/release/` |
+| `rk3588-dual` | `atk-dlrk3588` | `--rk3588 --dual-os` | `out/kernel-rk3588-dual/aarch64-unknown-none-softfloat/release/` |
 
 ### 8.2 `.h1cfg` 紧凑二进制容器格式 (`vmm/crates/taichu-config/src/codec.rs`)
 

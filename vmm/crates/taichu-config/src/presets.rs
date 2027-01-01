@@ -148,6 +148,11 @@ pub fn list_board_presets() -> Vec<BoardPresetInfo> {
 pub fn preset_by_id(id: &str) -> Option<HyperSystemConfig> {
     match id.trim().to_ascii_lowercase().as_str() {
         "qemu-virt" | "qemu" => Some(qemu_virt_preset()),
+        // Boot profiles share the same board ID and match the corresponding
+        // kernel's embedded configuration, including its virtual register ACL.
+        "qemu-smoke" => Some(qemu_smoke_preset()),
+        "qemu-dual" => Some(qemu_dual_os_preset()),
+        "rk3588-dual" => Some(rk3588_dual_os_preset()),
         "atk-dlrk3588" | "rk3588" | "dlrk3588" => Some(atk_dlrk3588_preset()),
         _ => None,
     }
@@ -264,16 +269,27 @@ pub fn qemu_virt_preset() -> HyperSystemConfig {
     make_system(
         "qemu-virt",
         platform,
-        ("taichu-el2", 0x4020_0000, 0x03e0_0000),
+        ("taichu-el2", boot::EL2_IMAGE_BASE, 0x03e0_0000),
         vms,
         ivshmem,
         Vec::new(),
         BootMetadata {
-            load_addr: 0x4100_0000,
+            load_addr: boot::EL2_IMAGE_BASE,
             load_path: "qemu-loader".into(),
             bootarg_node: "chosen".into(),
         },
     )
+}
+
+fn virtual_syscfg_acl() -> SysRegAcl {
+    SysRegAcl {
+        name: "VIRT_SYSCFG_CTL".into(),
+        reg_addr: 0x0906_0000,
+        write_mask: 0x0000_FFFF,
+        set_only_mask: 0,
+        clear_only_mask: 0,
+        cache_value: 0,
+    }
 }
 
 /// The embedded EL1 smoke test uses a 512 MiB QEMU machine. Its two partitions
@@ -294,11 +310,18 @@ pub fn qemu_smoke_preset() -> HyperSystemConfig {
     }
     cfg.ivshmem_channels[0].phys_addr = layout.shared_base();
     cfg.ivshmem_channels[0].size = boot::SHARED_SIZE;
+    cfg.default_sys_reg_acl.push(virtual_syscfg_acl());
     cfg
 }
 
 /// QEMU dual-guest RAM boot configuration.
 pub fn qemu_dual_os_preset() -> HyperSystemConfig {
+    let mut cfg = dual_os_layout();
+    cfg.default_sys_reg_acl.push(virtual_syscfg_acl());
+    cfg
+}
+
+fn dual_os_layout() -> HyperSystemConfig {
     let layout = KernelProfile::DualOs;
     let (linux, linux_size) = layout.private_bank(0);
     let (rtos, rtos_size) = layout.private_bank(1);
@@ -308,7 +331,11 @@ pub fn qemu_dual_os_preset() -> HyperSystemConfig {
         boot::EL2_RAM_START,
         layout.el2_ram_end() - boot::EL2_RAM_START,
     )];
-    cfg.hypervisor_reserved_ram = vec![MemoryRegion::ram("taichu-el2", 0x4020_0000, 0x03e0_0000)];
+    cfg.hypervisor_reserved_ram = vec![MemoryRegion::ram(
+        "taichu-el2",
+        boot::EL2_IMAGE_BASE,
+        0x03e0_0000,
+    )];
     cfg.vms = vec![
         VmConfig {
             id: 0,
@@ -397,7 +424,7 @@ pub fn qemu_dual_os_preset() -> HyperSystemConfig {
 pub fn atk_dlrk3588_preset() -> HyperSystemConfig {
     // The host GIC and UART are initialized in the RK3588 BSP. Keep the
     // tested virtual device addresses for both guests.
-    let mut cfg = qemu_dual_os_preset();
+    let mut cfg = dual_os_layout();
     cfg.board_name = "atk-dlrk3588".into();
     cfg.platform.compatible = "rockchip,rk3588".into();
     cfg.platform.cpu_compatible = "arm,cortex-a55".into();
@@ -409,7 +436,15 @@ pub fn atk_dlrk3588_preset() -> HyperSystemConfig {
         boot::SNAPSHOT_BASE,
         boot::SNAPSHOT_SIZE,
     ));
-    cfg.boot_metadata.load_addr = 0x4020_0000;
+    cfg.boot_metadata.load_addr = boot::EL2_IMAGE_BASE;
     cfg.boot_metadata.load_path = "taichu-rk3588-dual.img".into();
+    cfg
+}
+
+/// Exact boot configuration for the RK3588 dual-OS kernel. The general board
+/// preset leaves the ACL empty so callers can specify their own Vsyscfg window.
+pub fn rk3588_dual_os_preset() -> HyperSystemConfig {
+    let mut cfg = atk_dlrk3588_preset();
+    cfg.default_sys_reg_acl.push(virtual_syscfg_acl());
     cfg
 }

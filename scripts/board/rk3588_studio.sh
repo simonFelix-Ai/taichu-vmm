@@ -10,6 +10,7 @@ slot="$3"
 guest="$4"
 trials="$5"
 stress="$6"
+throughput_trials=3
 images=out/guest-images
 vmm=out/kernel-rk3588-dual/aarch64-unknown-none-softfloat/release/taichu-rk3588-dual.img
 data=out/rk3588/studio
@@ -66,12 +67,14 @@ measure() {
     local mode="$1"
     shift
     echo "STUDIO_PHASE $mode"
-    run_ps measure_rk3588_rtos -Mode "$mode" -Trials "$trials" -StressSeconds "$stress" "$@" \
+    run_ps measure_rk3588_rtos -Mode "$mode" -Trials "$trials" -StressSeconds "$stress" \
+        -ThroughputTrials "$throughput_trials" "$@" \
         | tee "$run/${mode,,}.log"
 }
 
 publish() {
-    python3 scripts/board/summarize_rk3588.py "$run" "$1" "$trials" "$stress" "$port"
+    python3 scripts/board/summarize_rk3588.py "$run" "$1" "$trials" "$stress" "$port" \
+        --throughput-trials "$throughput_trials"
 }
 
 case "$operation" in

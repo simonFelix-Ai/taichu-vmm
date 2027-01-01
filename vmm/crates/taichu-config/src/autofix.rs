@@ -7,10 +7,11 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::scenarios::{compute_free_ram_spans, subtract_span};
+use crate::scenarios::{compute_free_ram_spans, find_aligned_span, subtract_span};
 use crate::schema::{
     format_bdf, parse_bdf, GicVersion, HyperSystemConfig, MemoryRegion, SysRegAcl,
-    ValidationReport, GIC_MAX_INTID, GIC_PPI_BASE, GIC_SPI_BASE, PAGE_SIZE_4K,
+    ValidationReport, VirtioDeviceConfig, VmOsImages, GIC_MAX_INTID, GIC_PPI_BASE, GIC_SPI_BASE,
+    PAGE_SIZE_4K,
 };
 use crate::validator::validate_config;
 
@@ -44,27 +45,13 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-fn find_free_span(free: &mut Vec<(u64, u64)>, size: u64, preferred_align: u64) -> Option<u64> {
-    for align in [preferred_align, PAGE_SIZE_4K] {
-        for idx in 0..free.len() {
-            let (s, e) = free[idx];
-            let Some(aligned) = align_up_checked(s, align) else {
-                continue;
-            };
-            if aligned < e && (e - aligned) >= size {
-                let end = aligned.checked_add(size)?;
-                subtract_span(free, aligned, end);
-                return Some(aligned);
-            }
-        }
-    }
-    None
-}
-
-/// Finds a 4 KiB-aligned address `addr` such that `[addr, addr + size)` does not overflow `u64`
-/// and does not overlap any interval in `occupied`. Returns `None` only if `size` is so large
-/// that no non-overflowing gap exists in the 64-bit address space.
-fn find_non_overlapping_addr(occupied: &[(u64, u64)], start_hint: u64, size: u64) -> Option<u64> {
+/// Find an aligned gap when no declared RAM bank fits the allocation.
+fn find_non_overlapping_addr(
+    occupied: &[(u64, u64)],
+    start_hint: u64,
+    size: u64,
+    align: u64,
+) -> Option<u64> {
     let mut sorted: Vec<(u64, u64)> = occupied.to_vec();
     sorted.sort_unstable();
 
@@ -77,7 +64,7 @@ fn find_non_overlapping_addr(occupied: &[(u64, u64)], start_hint: u64, size: u64
                     break;
                 }
                 if overlaps(cand, end, s, e) {
-                    cand = align_up_4k_checked(e)?;
+                    cand = align_up_checked(e, align)?;
                     advanced = true;
                     break;
                 }
@@ -88,12 +75,12 @@ fn find_non_overlapping_addr(occupied: &[(u64, u64)], start_hint: u64, size: u64
         }
     };
 
-    let hint = align_down_4k(start_hint);
+    let hint = start_hint & !(align - 1);
     if let Some(addr) = search_from(hint) {
         return Some(addr);
     }
-    if hint != PAGE_SIZE_4K {
-        return search_from(PAGE_SIZE_4K);
+    if hint != align {
+        return search_from(align);
     }
     None
 }
@@ -115,23 +102,29 @@ pub fn auto_fix_config(cfg: &mut HyperSystemConfig) -> AutoFixReport {
     // 3. Fix CPU affinity count mismatches, out-of-range cores, and cross-VM collisions
     fix_cpus(cfg, &mut actions);
 
-    // 4. Relocate overlapping PA regions (hypervisor reserved + VM RAM + explicit IVSHMEM)
+    // 4. Resolve membership and register windows before placing shared memory.
+    fix_ivshmem_and_bdfs(cfg, &mut actions);
+    fix_sys_reg_acls(cfg, &mut actions);
+
+    // 5. Relocate overlapping PA regions (hypervisor reserved + VM RAM + explicit IVSHMEM)
+    let original_bases: Vec<Vec<_>> = cfg
+        .vms
+        .iter()
+        .map(|vm| vm.memory.iter().map(|r| (r.host_pa, r.guest_ipa)).collect())
+        .collect();
     fix_physical_memory(cfg, &mut actions);
 
-    // 5. Fix passthrough MMIO PA overlaps across VMs
+    // 6. Fix passthrough MMIO PA overlaps across VMs
     fix_passthrough_mmio(cfg, &mut actions);
 
-    // 6. Fix intra-VM guest IPA overlaps (RAM + passthrough MMIO)
+    // 7. Fix intra-VM guest IPA overlaps (RAM, MMIO, VirtIO and IVSHMEM).
     fix_guest_ipas(cfg, &mut actions);
+    for (vm, bases) in cfg.vms.iter_mut().zip(original_bases) {
+        relocate_images(&mut vm.os_images, &vm.memory, &bases);
+    }
 
-    // 7. Reassign invalid/conflicting physical SPI IRQs
+    // 8. Reassign invalid/conflicting physical SPI IRQs
     fix_irqs(cfg, &mut actions);
-
-    // 8. Fix IVSHMEM duplicate names, unknown/duplicate VM peers, and physical/virtual BDF collisions
-    fix_ivshmem_and_bdfs(cfg, &mut actions);
-
-    // 9. Fix invalid CRU/PMUCRU register ACL masks
-    fix_sys_reg_acls(cfg, &mut actions);
 
     let validation_after = validate_config(cfg);
     AutoFixReport {
@@ -381,6 +374,9 @@ fn fix_platform_basics(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
 }
 
 fn fix_vm_identities(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
+    // Do not consume a later VM's valid ID to repair an earlier invalid one.
+    let assigned: BTreeSet<_> = cfg.vms.iter().map(|vm| vm.id).collect();
+    let mut available = (0..u16::MAX).filter(|id| !assigned.contains(id));
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
     for idx in 0..cfg.vms.len() {
@@ -405,17 +401,15 @@ fn fix_vm_identities(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
             seen_names.insert(new_name.clone());
             actions.push(format!("Renamed VM[{idx}] '{old}' -> '{new_name}'"));
         }
-        if !seen_ids.insert(cfg.vms[idx].id) {
-            let next_id = (0u16..=u16::MAX)
-                .find(|id| !seen_ids.contains(id))
-                .unwrap_or(0);
+        if cfg.vms[idx].id == u16::MAX || !seen_ids.insert(cfg.vms[idx].id) {
             let old_id = cfg.vms[idx].id;
-            cfg.vms[idx].id = next_id;
-            seen_ids.insert(next_id);
-            actions.push(format!(
-                "Reassigned duplicate VM '{}' id {old_id} -> {next_id}",
-                cfg.vms[idx].name
-            ));
+            if let Some(next_id) = available.next() {
+                cfg.vms[idx].id = next_id;
+                actions.push(format!(
+                    "Reassigned invalid or duplicate VM '{}' id {old_id} -> {next_id}",
+                    cfg.vms[idx].name
+                ));
+            }
         }
         if cfg.vms[idx].priority >= 255 {
             cfg.vms[idx].priority = 254;
@@ -528,14 +522,6 @@ fn fix_alignments(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
             ));
             ch.size = aligned;
         }
-        if ch.phys_addr != 0 && ch.phys_addr % PAGE_SIZE_4K != 0 {
-            let aligned = align_down_4k(ch.phys_addr);
-            actions.push(format!(
-                "Aligned IVSHMEM '{}' phys_addr 0x{:x} -> 0x{aligned:x}",
-                ch.name, ch.phys_addr
-            ));
-            ch.phys_addr = aligned;
-        }
         if ch.phys_addr != 0 && ch.phys_addr.checked_add(ch.size).is_none() {
             let old_pa = ch.phys_addr;
             let old_sz = ch.size;
@@ -555,7 +541,10 @@ fn fix_cpus(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
     let total_cores = cfg.platform.cpu_count;
     let mut used_exclusive = BTreeSet::<u32>::new();
 
-    for vm in &mut cfg.vms {
+    // Keep the VM order in the configuration, but reserve dedicated cores first.
+    let mut by_exclusivity: Vec<_> = cfg.vms.iter_mut().collect();
+    by_exclusivity.sort_by_key(|vm| !vm.exclusive_cpus);
+    for vm in by_exclusivity {
         if vm.vcpu_count == 0 {
             vm.vcpu_count = 1;
             actions.push(format!("Set VM '{}' vcpu_count from 0 to 1", vm.name));
@@ -570,14 +559,21 @@ fn fix_cpus(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
 
         let mut new_aff = Vec::with_capacity(vm.vcpu_count as usize);
         let mut local_used = BTreeSet::<u32>::new();
+        // When sharing is unavoidable, retain valid affinities so unrelated
+        // dedicated VMs do not also lose their exclusivity.
+        let must_share = !vm.exclusive_cpus
+            && vm.vcpu_count as usize > total_cores as usize - used_exclusive.len();
+        let preferred: BTreeSet<_> = vm
+            .vcpu_affinity
+            .iter()
+            .take(vm.vcpu_count as usize)
+            .copied()
+            .filter(|c| *c < total_cores && (must_share || !used_exclusive.contains(c)))
+            .collect();
 
         for i in 0..(vm.vcpu_count as usize) {
             let orig = vm.vcpu_affinity.get(i).copied();
-            let valid_orig = orig.filter(|&c| {
-                c < total_cores
-                    && !local_used.contains(&c)
-                    && (!vm.exclusive_cpus || !used_exclusive.contains(&c))
-            });
+            let valid_orig = orig.filter(|c| preferred.contains(c) && !local_used.contains(c));
 
             if let Some(c) = valid_orig {
                 local_used.insert(c);
@@ -585,9 +581,9 @@ fn fix_cpus(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
                     used_exclusive.insert(c);
                 }
                 new_aff.push(c);
-            } else if let Some(free_c) =
-                (0..total_cores).find(|c| !local_used.contains(c) && !used_exclusive.contains(c))
-            {
+            } else if let Some(free_c) = (0..total_cores).find(|c| {
+                !local_used.contains(c) && !used_exclusive.contains(c) && !preferred.contains(c)
+            }) {
                 local_used.insert(free_c);
                 if vm.exclusive_cpus {
                     used_exclusive.insert(free_c);
@@ -597,7 +593,9 @@ fn fix_cpus(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
                     "Reassigned VM '{}' vCPU {i} core {:?} -> free core {free_c}",
                     vm.name, orig
                 ));
-            } else if let Some(shared_c) = (0..total_cores).find(|c| !local_used.contains(c)) {
+            } else if let Some(shared_c) =
+                (0..total_cores).find(|c| !local_used.contains(c) && !preferred.contains(c))
+            {
                 vm.exclusive_cpus = false;
                 local_used.insert(shared_c);
                 new_aff.push(shared_c);
@@ -652,23 +650,22 @@ fn place_non_overlapping(
     free_ram: Option<&mut Vec<(u64, u64)>>,
     preferred_align: u64,
     start_hint: u64,
-    size: &mut u64,
-) -> u64 {
+    size: u64,
+) -> Option<u64> {
+    let start = free_ram
+        .as_deref()
+        .and_then(|free| {
+            find_aligned_span(free, size, preferred_align)
+                .or_else(|| find_aligned_span(free, size, PAGE_SIZE_4K))
+        })
+        .or_else(|| find_non_overlapping_addr(occupied, start_hint, size, PAGE_SIZE_4K))?;
+    let end = start.checked_add(size)?;
+    occupied.push((start, end));
+    // A fallback outside the declared banks may still cover part of a bank.
     if let Some(free) = free_ram {
-        if let Some(pa) = find_free_span(free, *size, preferred_align) {
-            occupied.push((pa, pa + *size));
-            return pa;
-        }
+        subtract_span(free, start, end);
     }
-    if let Some(pa) = find_non_overlapping_addr(occupied, start_hint, *size) {
-        occupied.push((pa, pa + *size));
-        return pa;
-    }
-    // Pathological huge size that cannot fit anywhere without overflowing u64 -> clamp to 4 KiB.
-    *size = PAGE_SIZE_4K;
-    let pa = find_non_overlapping_addr(occupied, PAGE_SIZE_4K, *size).unwrap_or(PAGE_SIZE_4K);
-    occupied.push((pa, pa + *size));
-    pa
+    Some(start)
 }
 
 fn fix_physical_memory(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
@@ -684,8 +681,11 @@ fn fix_physical_memory(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
         };
         if has_conflict {
             let old_pa = reg.host_pa;
-            let new_pa =
-                place_non_overlapping(&mut occupied, None, PAGE_SIZE_4K, old_pa, &mut reg.size);
+            let Some(new_pa) =
+                place_non_overlapping(&mut occupied, None, PAGE_SIZE_4K, old_pa, reg.size)
+            else {
+                continue;
+            };
             reg.host_pa = new_pa;
             actions.push(format!(
                 "Relocated overlapping hypervisor_reserved_ram[{idx}] '{}' host_pa 0x{old_pa:x} -> 0x{new_pa:x}",
@@ -722,13 +722,18 @@ fn fix_physical_memory(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
                 subtract_span(&mut free_ram, reg.host_pa, end);
             } else {
                 let old_pa = reg.host_pa;
-                let new_pa = place_non_overlapping(
+                let Some(new_pa) = place_non_overlapping(
                     &mut occupied,
                     Some(&mut free_ram),
                     0x0020_0000,
                     old_pa,
-                    &mut reg.size,
-                );
+                    reg.size,
+                ) else {
+                    continue;
+                };
+                if old_pa == new_pa {
+                    continue;
+                }
                 actions.push(format!(
                     "Relocated VM '{}' RAM '{}' host_pa 0x{old_pa:x} -> 0x{new_pa:x} (size=0x{:x})",
                     vm.name, reg.name, reg.size
@@ -741,35 +746,89 @@ fn fix_physical_memory(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
         }
     }
 
+    if cfg.ivshmem_channels.is_empty() {
+        return;
+    }
+    // Start with each VM's fixed devices, then reserve each assigned BAR2
+    // only in the address spaces of its peers.
+    let mut windows: Vec<_> = cfg
+        .vms
+        .iter()
+        .map(|vm| {
+            let ranges = vm
+                .fixed_mmio_windows(
+                    &cfg.platform,
+                    &cfg.ivshmem_channels,
+                    &cfg.default_sys_reg_acl,
+                )
+                .map(|(_, start, size)| (start, start.saturating_add(size)))
+                .collect::<Vec<_>>();
+            (vm.name.as_str(), ranges)
+        })
+        .collect();
     for ch in &mut cfg.ivshmem_channels {
-        if ch.phys_addr == 0 {
+        let old_pa = ch.phys_addr;
+        if old_pa == 0 {
             continue;
         }
-        let ch_end = ch.phys_addr.checked_add(ch.size);
-        let has_pa_conflict = match ch_end {
-            Some(end) => occupied
+        // The allocator searches for physical backing of length ch.size.
+        // To also fit BAR2, its end must stay at least `padding` bytes below
+        // the next guest window and the exclusive address-space limit.
+        let padding = ch.bar2_window_size() - ch.size;
+        let guest_blocks = windows
+            .iter()
+            .filter(|(name, _)| ch.has_peer(name))
+            .flat_map(|(_, ranges)| ranges)
+            .map(|&(start, end)| (start.saturating_sub(padding), end))
+            .chain((padding > 0).then_some((u64::MAX - padding, u64::MAX)));
+        let alignment = ch.bar2_alignment();
+        let mut pa = old_pa & !(alignment - 1);
+        // Rounding down at a bank boundary can leave the original RAM span.
+        if pa != old_pa {
+            if let Some(&span) = free_ram
                 .iter()
-                .any(|&(s, e)| overlaps(ch.phys_addr, end, s, e)),
-            None => true,
-        };
-        if !has_pa_conflict {
-            let end = ch_end.unwrap();
-            occupied.push((ch.phys_addr, end));
-            subtract_span(&mut free_ram, ch.phys_addr, end);
-        } else {
-            let old_pa = ch.phys_addr;
-            let new_pa = place_non_overlapping(
-                &mut occupied,
-                Some(&mut free_ram),
-                PAGE_SIZE_4K,
-                old_pa,
-                &mut ch.size,
-            );
+                .find(|&&(s, e)| pa < s && s <= old_pa && old_pa < e)
+            {
+                pa = find_aligned_span(&[span], ch.size, alignment).unwrap_or(0);
+            }
+        }
+        let fits = pa.checked_add(ch.size).is_some_and(|end| {
+            occupied
+                .iter()
+                .copied()
+                .chain(guest_blocks.clone())
+                .all(|(s, e)| !overlaps(pa, end, s, e))
+        });
+        if pa == 0 || !fits {
+            let mut available = free_ram.clone();
+            subtract_span(&mut available, 0, PAGE_SIZE_4K);
+            for (start, end) in guest_blocks.clone() {
+                subtract_span(&mut available, start, end);
+            }
+            let Some(new_pa) = find_aligned_span(&available, ch.size, alignment).or_else(|| {
+                let mut blocked = occupied.clone();
+                blocked.push((0, PAGE_SIZE_4K));
+                blocked.extend(guest_blocks);
+                find_non_overlapping_addr(&blocked, old_pa, ch.size, alignment)
+            }) else {
+                continue;
+            };
+            pa = new_pa;
+        }
+        if pa != old_pa {
             actions.push(format!(
-                "Relocated IVSHMEM '{}' phys_addr 0x{old_pa:x} -> 0x{new_pa:x}",
+                "Relocated IVSHMEM '{}' phys_addr 0x{old_pa:x} -> 0x{pa:x}",
                 ch.name
             ));
-            ch.phys_addr = new_pa;
+            ch.phys_addr = pa;
+        }
+        let end = pa + ch.size;
+        occupied.push((pa, end));
+        subtract_span(&mut free_ram, pa, end);
+        for (name, ranges) in &mut windows {
+            if let Some(window) = ch.peer_ipa_range(name) {
+                ranges.push(window);
+            }
         }
     }
 }
@@ -787,13 +846,11 @@ fn fix_passthrough_mmio(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) 
                 };
                 if has_conflict {
                     let old_pa = mmio.host_pa;
-                    let new_pa = place_non_overlapping(
-                        &mut occupied,
-                        None,
-                        PAGE_SIZE_4K,
-                        old_pa,
-                        &mut mmio.size,
-                    );
+                    let Some(new_pa) =
+                        place_non_overlapping(&mut occupied, None, PAGE_SIZE_4K, old_pa, mmio.size)
+                    else {
+                        continue;
+                    };
                     actions.push(format!(
                         "Relocated VM '{}' device '{}' MMIO PA 0x{old_pa:x} -> 0x{new_pa:x}",
                         vm.name, dev.name
@@ -807,9 +864,63 @@ fn fix_passthrough_mmio(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) 
     }
 }
 
+// Resolve against the original mappings once, so a moved entry cannot be
+// picked up again by a later relocation. Prefer direct backing for ambiguous IPAs.
+fn relocate_images(images: &mut VmOsImages, memory: &[MemoryRegion], bases: &[(u64, u64)]) {
+    for (load, entry, size) in [
+        (
+            &mut images.kernel_load_pa,
+            &mut images.kernel_entry_ipa,
+            images.kernel_size,
+        ),
+        (
+            &mut images.dtb_load_pa,
+            &mut images.dtb_entry_ipa,
+            images.dtb_size,
+        ),
+        (
+            &mut images.ramdisk_load_pa,
+            &mut images.ramdisk_entry_ipa,
+            images.ramdisk_size,
+        ),
+    ] {
+        if size == 0 {
+            continue;
+        }
+        let mapping = memory
+            .iter()
+            .zip(bases)
+            .filter_map(|(reg, &(pa, ipa))| {
+                let offset = entry.checked_sub(ipa).filter(|off| *off < reg.size)?;
+                let direct = pa.checked_add(offset) == Some(*load)
+                    && offset.checked_add(size).is_some_and(|end| end <= reg.size);
+                Some((reg, offset, direct))
+            })
+            .min_by_key(|&(_, _, direct)| !direct);
+        if let Some((reg, offset, direct)) = mapping {
+            *entry = reg.guest_ipa + offset;
+            if direct {
+                *load = reg.host_pa + offset;
+            }
+        }
+    }
+}
+
 fn fix_guest_ipas(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
     for vm in &mut cfg.vms {
-        let mut occupied: Vec<(u64, u64)> = Vec::new();
+        let mut occupied: Vec<_> = cfg
+            .ivshmem_channels
+            .iter()
+            .filter_map(|ch| ch.peer_ipa_range(&vm.name))
+            .collect();
+        occupied.extend(
+            vm.fixed_mmio_windows(
+                &cfg.platform,
+                &cfg.ivshmem_channels,
+                &cfg.default_sys_reg_acl,
+            )
+            .map(|(_, start, size)| (start, start.saturating_add(size))),
+        );
         for reg in &mut vm.memory {
             let has_conflict = match reg.guest_end() {
                 Some(end) => occupied
@@ -819,13 +930,11 @@ fn fix_guest_ipas(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
             };
             if has_conflict {
                 let old_ipa = reg.guest_ipa;
-                let new_ipa = place_non_overlapping(
-                    &mut occupied,
-                    None,
-                    PAGE_SIZE_4K,
-                    old_ipa,
-                    &mut reg.size,
-                );
+                let Some(new_ipa) =
+                    place_non_overlapping(&mut occupied, None, PAGE_SIZE_4K, reg.host_pa, reg.size)
+                else {
+                    continue;
+                };
                 actions.push(format!(
                     "Relocated VM '{}' RAM '{}' guest_ipa 0x{old_ipa:x} -> 0x{new_ipa:x}",
                     vm.name, reg.name
@@ -847,13 +956,15 @@ fn fix_guest_ipas(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
                 };
                 if has_conflict {
                     let old_ipa = mmio.guest_ipa;
-                    let new_ipa = place_non_overlapping(
+                    let Some(new_ipa) = place_non_overlapping(
                         &mut occupied,
                         None,
                         PAGE_SIZE_4K,
                         old_ipa,
-                        &mut mmio.size,
-                    );
+                        mmio.size,
+                    ) else {
+                        continue;
+                    };
                     actions.push(format!(
                         "Relocated VM '{}' device '{}' MMIO guest_ipa 0x{old_ipa:x} -> 0x{new_ipa:x}",
                         vm.name, dev.name
@@ -863,6 +974,34 @@ fn fix_guest_ipas(cfg: &mut HyperSystemConfig, actions: &mut Vec<String>) {
                 } else if let Some(end) = mmio.guest_end() {
                     occupied.push((mmio.guest_ipa, end));
                 }
+            }
+        }
+
+        // Preserve every non-conflicting trap before finding replacement addresses.
+        let mut displaced = Vec::new();
+        for (idx, dev) in vm.virtio_devices.iter_mut().enumerate() {
+            let base = dev.effective_mmio_base(idx);
+            if let Some(end) = base.checked_add(VirtioDeviceConfig::MMIO_SIZE) {
+                if !occupied.iter().any(|&(s, e)| overlaps(base, end, s, e)) {
+                    occupied.push((base, end));
+                    continue;
+                }
+            }
+            displaced.push((idx, dev, base));
+        }
+        for (idx, dev, base) in displaced {
+            if let Some(new_base) = place_non_overlapping(
+                &mut occupied,
+                None,
+                PAGE_SIZE_4K,
+                VirtioDeviceConfig::default_mmio_base(idx),
+                VirtioDeviceConfig::MMIO_SIZE,
+            ) {
+                dev.mmio_base = Some(new_base);
+                actions.push(format!(
+                    "Relocated VM '{}' VirtIO '{}' MMIO base 0x{base:x} -> 0x{new_base:x}",
+                    vm.name, dev.name
+                ));
             }
         }
     }

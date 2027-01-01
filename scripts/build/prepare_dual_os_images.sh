@@ -33,6 +33,12 @@ ALPINE_MIRRORS=(
 fetch_first_ok() {
     local out_path="$1"
     shift
+    if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+        # --force can re-extract an existing cache without refreshing it.
+        [[ -s "$out_path" ]] && return 0
+        echo "[prepare_dual_os] Offline mode requires cached $out_path" >&2
+        return 1
+    fi
     local url
     for url in "$@"; do
         echo "[prepare_dual_os] Fetching ${url} ..."

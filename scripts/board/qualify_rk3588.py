@@ -195,9 +195,18 @@ def parse_window(line):
     data = fields(line)
     if not data["freq"]:
         raise RuntimeError("RTOS timer frequency is zero")
-    for key in ("irq_p99", "irq_max", "dispatch_p99", "dispatch_max", "jitter_p99", "jitter_max"):
-        data[key + "_us"] = round(data[key] * 1_000_000 / data["freq"], 3)
+    for metric in ("irq", "dispatch", "jitter"):
+        if data[metric + "_p99"] > data[metric + "_max"]:
+            raise RuntimeError(f"RTOS {metric} P99 exceeds its maximum")
+        for key in (metric + "_p99", metric + "_max"):
+            data[key + "_us"] = round(data[key] * 1_000_000 / data["freq"], 3)
     return data
+
+
+def control_peak(control, freq):
+    # Keep the raw RTCTRL counters just as RTLAT does for each window.
+    ticks = int(control[3])
+    return {"freq": freq, "irq_max": ticks, "max_irq_us": round(ticks * 1_000_000 / freq, 3)}
 
 
 def capture(board, trials):
@@ -251,7 +260,7 @@ def observe_phase(board, trials):
         "window_max_irq_us": max(w["irq_max_us"] for w in windows),
         "observed_cycles": int(control[1]),
         "missed_periods": int(control[2]),
-        "max_irq_us": round(int(control[3]) * 1_000_000 / freq, 3),
+        **control_peak(control, freq),
     }
 
 
@@ -269,9 +278,12 @@ def cpu_percentages(start, finish):
         if len(start.get(core, [])) != 8 or len(finish.get(core, [])) != 8:
             raise RuntimeError(f"incomplete /proc/stat counters for CPU {core}")
         usage = [new - old for old, new in zip(start[core], finish[core])]
-        if sum(usage) <= 0:
+        total = sum(usage)
+        # Linux can revise per-CPU iowait downwards (proc_stat(5)).
+        idle_and_iowait = usage[3] + usage[4]
+        if total <= 0 or idle_and_iowait < 0 or min(usage[:4] + usage[5:]) < 0:
             raise RuntimeError(f"invalid /proc/stat interval for CPU {core}")
-        busy[core] = round(100 * (sum(usage) - usage[3] - usage[4]) / sum(usage), 2)
+        busy[core] = round(100 * (total - idle_and_iowait) / total, 2)
     return busy
 
 
@@ -431,7 +443,7 @@ def recover(board, runs, attempts, freq, warm_reboot=False):
             "replayed": int(after[3]), "journal_overflow": int(after[4]),
             "drained_after_ready": int(stopped[3]),
             "control_cycles": int(control[1]), "missed_periods": int(control[2]),
-            "max_irq_us": round(int(control[3]) * 1_000_000 / freq, 3),
+            **control_peak(control, freq),
         }
         if panic is not None:
             run["panic_to_ready_s"] = round(ready - panic, 3)
@@ -517,6 +529,13 @@ def timing_failures(checks, budget):
     peaks = {}
     checks.pop("irq_over_budget_us", None)
 
+    def peak_us(sample):
+        # The displayed three decimals can round an over-budget tick down
+        # to the limit. Older reports only have the converted fields.
+        if "irq_max" in sample and sample.get("freq"):
+            return sample["irq_max"] * 1_000_000 / sample["freq"]
+        return sample["max_irq_us"] if "max_irq_us" in sample else sample["irq_max_us"]
+
     def record(name, peak, missed):
         if missed:
             failures.append(f"{name}: missed {missed} control periods")
@@ -533,20 +552,20 @@ def timing_failures(checks, budget):
             continue
         if any(w["early"] or w["rebases"] or w["overruns"] for w in windows):
             failures.append(f"{phase}: invalid, rebased or overrun samples")
-        peak = max(w["irq_max_us"] for w in windows)
+        peak = max(map(peak_us, windows))
         if isinstance(values, list):
             record(phase, peak, 0)
         else:
             if values["observed_cycles"] < sum(w["samples"] for w in windows):
                 failures.append(f"{phase}: continuous observation did not cover all samples")
-            record(phase, max(peak, values["max_irq_us"]), values["missed_periods"])
+            record(phase, max(peak, peak_us(values)), values["missed_periods"])
 
     for phase in ("unlimited", "cpu_limited"):
         for index, sample in enumerate(checks.get("model_workload", {}).get(phase, []), 1):
-            record(f"{phase} #{index}", sample["max_irq_us"], sample["missed_periods"])
+            record(f"{phase} #{index}", peak_us(sample), sample["missed_periods"])
     for phase in ("warm_reboot", "recovery"):
         for index, sample in enumerate(checks.get(phase, []), 1):
-            record(f"{phase} #{index}", sample["max_irq_us"], sample["missed_periods"])
+            record(f"{phase} #{index}", peak_us(sample), sample["missed_periods"])
     if peaks:
         checks["irq_over_budget_us"] = peaks
     return failures
@@ -731,7 +750,9 @@ def load(board, args, checks, staged=None, model=False):
             transfers[name] = method
         checks["transfer"] = transfers
         board.line(f"booti 0x40200000 - {args.board_dtb:#x}")
-        isolation = board.expect(rb"\A((?s:.*?))Stage-2 isolation verified private_pages=(\d+) shared_pages=(\d+)", 15)
+        isolation = board.expect(
+            rb"\A((?s:.*?))Stage-2 isolation verified private_pages=(\d+) shared_pages=(\d+)\r?\n", 15
+        )
         checks["ownership"] = {
             "private_pages": int(isolation[2]), "shared_pages": int(isolation[3]),
             "can1_exclusive_rtos": b"verified exclusive can1-pio mapping to freertos-vm1" in isolation[1],
@@ -1100,7 +1121,7 @@ def measure_model(board, result, args, freq):
                 raise RuntimeError("model throughput and RTOS sample count must be positive")
             windows.append({"tokens_per_second": rate, "observed_cycles": cycles,
                             "missed_periods": int(control[2]),
-                            "max_irq_us": round(int(control[3]) * 1_000_000 / freq, 3)})
+                            **control_peak(control, freq)})
 
 
 def isolate_workloads(board, checks, args, model_error):

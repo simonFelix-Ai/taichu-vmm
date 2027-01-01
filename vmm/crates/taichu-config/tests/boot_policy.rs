@@ -90,6 +90,36 @@ fn dual_os_payloads_must_resolve_to_private_ram_before_el2_reads_them() {
 }
 
 #[test]
+fn linux_boot_reservations_must_be_disjoint_even_when_each_fits_in_ram() {
+    let policy = KernelProfile::DualOs;
+    let mut cfg = qemu_dual_os_preset();
+    let images = &mut cfg.vms[0].os_images;
+    images.dtb_load_pa = images.kernel_load_pa + images.kernel_size;
+    images.dtb_entry_ipa = images.dtb_load_pa;
+    images.ramdisk_load_pa = images.dtb_load_pa + images.dtb_size;
+    images.ramdisk_entry_ipa = images.ramdisk_load_pa;
+    let (kernel, dtb, ramdisk) = (
+        images.kernel_load_pa,
+        images.dtb_load_pa,
+        images.ramdisk_load_pa,
+    );
+    assert_eq!(policy.check_assignments(&cfg), Ok(()));
+    for (dtb, ramdisk) in [(dtb - 4, ramdisk), (dtb, kernel), (dtb, ramdisk - 4)] {
+        let mut bad = cfg.clone();
+        let l = &mut bad.vms[0].os_images;
+        l.dtb_load_pa = dtb;
+        l.dtb_entry_ipa = dtb;
+        l.ramdisk_load_pa = ramdisk;
+        l.ramdisk_entry_ipa = ramdisk;
+        assert!(validate_config(&bad).is_valid());
+        assert_eq!(
+            policy.check_assignments(&bad),
+            Err("overlapping Linux boot payload reservations")
+        );
+    }
+}
+
+#[test]
 fn qualification_allows_only_can1_pio_and_limits_model_ram_to_linux() {
     let mut cfg = atk_dlrk3588_preset();
     let policy = KernelProfile::Rk3588Qualification;

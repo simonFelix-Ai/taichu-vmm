@@ -264,16 +264,92 @@ fn dts_generation_and_live_dtc_compilation() {
 
 #[test]
 fn qemu_script_exporter_produces_expected_artifact() {
-    let cfg = qemu_virt_preset();
+    let mut cfg = qemu_virt_preset();
     let script = export_qemu_script(&cfg, &QemuLaunchOptions::default());
     assert!(script.contains("#!/usr/bin/env bash"));
     assert!(script.contains("qemu-system-aarch64"));
     assert!(script.contains("gic-version=3,iommu=smmuv3,virtualization=true"));
     assert!(script.contains("system.h1cfg"));
+    assert!(script.contains("Missing nand_flash.img"));
+    assert!(script.contains("BASH_SOURCE[0]"));
+    let no_dtb = QemuLaunchOptions {
+        dtb_path: String::new(),
+        ..Default::default()
+    };
+    assert!(!export_qemu_script(&cfg, &no_dtb).contains("-dtb "));
+    // The QEMU boot ROM and a raw DTB loader cannot both occupy 0x4000_0000.
+    assert!(script.contains("-dtb 'system.dtb'"));
+    assert!(!script.contains("loader,file=system.dtb"));
+    assert!(!script.contains("-kernel "));
+    assert_eq!(script.matches("taichu-kernel.bin").count(), 1);
+    assert!(script.contains("loader,file=taichu-kernel.bin,addr=0x40200000,cpu-num=0"));
+    assert_eq!(cfg.boot_metadata.load_addr, 0x4020_0000);
 
     // Verify no Info-level false errors exist on valid presets
     let report = validate_config(&cfg);
     assert_eq!(report.count(Severity::Error), 0);
+
+    for (load, expected) in [(0, "0x40200000"), (0x4080_0000, "0x40800000")] {
+        cfg.boot_metadata.load_addr = load;
+        let opts = QemuLaunchOptions {
+            hypervisor_bin: "vmm, test.elf".into(),
+            dtb_path: "boot tree,1.dtb".into(),
+            ..Default::default()
+        };
+        let custom = export_qemu_script(&cfg, &opts);
+        assert!(custom.contains("-dtb 'boot tree,1.dtb'"));
+        assert!(custom.contains(&format!(
+            "'loader,file=vmm,, test.elf,addr={expected},cpu-num=0'"
+        )));
+    }
+    cfg.platform.ram_regions[0].size = (512 << 20) + 4096;
+    assert!(export_qemu_script(&cfg, &Default::default()).contains("-m 513M"));
+}
+
+#[test]
+fn kernel_presets_include_the_virtual_register_exactly_once() {
+    for id in ["qemu-smoke", "qemu-dual", "rk3588-dual"] {
+        let cfg = preset_by_id(id).unwrap();
+        assert!(validate_config(&cfg).valid, "{id}");
+        let [acl] = cfg.default_sys_reg_acl.as_slice() else {
+            panic!("expected one virtual register for {id}");
+        };
+        assert_eq!((acl.reg_addr, acl.write_mask), (0x0906_0000, 0xffff));
+    }
+    // Board templates let users define a different Vsyscfg window.
+    for id in ["qemu-virt", "atk-dlrk3588"] {
+        assert!(preset_by_id(id).unwrap().default_sys_reg_acl.is_empty());
+    }
+}
+
+#[test]
+fn qemu_dual_launcher_includes_the_four_guest_payloads_at_their_load_addresses() {
+    let mut cfg = taichu_config::qemu_dual_os_preset();
+    assert_eq!(taichu_config::preset_by_id("qemu-dual"), Some(cfg.clone()));
+    let opts = QemuLaunchOptions::default();
+    for dtb in [0x5400_0000, 0x5400_1000] {
+        cfg.vms[0].os_images.dtb_load_pa = dtb;
+        cfg.vms[0].os_images.dtb_entry_ipa = dtb;
+        let script = export_qemu_script(&cfg, &opts);
+        assert_eq!(script.matches("loader,file=guest-images/").count(), 4);
+        for (file, addr) in [
+            ("Image", 0x5020_0000),
+            ("linux-guest-auto.dtb", dtb),
+            ("initramfs.cpio.gz", 0x5500_0000),
+            ("freertos.bin", 0x7200_0000),
+        ] {
+            assert!(script.contains(&format!(
+                "'loader,file=guest-images/{file},addr=0x{addr:x},force-raw=on'"
+            )));
+        }
+    }
+    for other in [
+        qemu_virt_preset(),
+        taichu_config::presets::qemu_smoke_preset(),
+        taichu_config::atk_dlrk3588_preset(),
+    ] {
+        assert!(!export_qemu_script(&other, &opts).contains("guest-images/"));
+    }
 }
 
 #[test]

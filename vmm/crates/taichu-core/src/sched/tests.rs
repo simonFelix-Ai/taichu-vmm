@@ -3,6 +3,65 @@
 
 use super::*;
 
+fn register(sched: &mut PriorityScheduler, id: u16, priority: u8, state: VcpuState) -> VcpuKey {
+    let key = VcpuKey::new(VmId::new(id), VcpuId::BSP);
+    sched
+        .register_vcpu(
+            key.vm_id,
+            key.vcpu_id,
+            0,
+            priority,
+            SchedPolicy::RoundRobin,
+            1,
+            state,
+        )
+        .unwrap();
+    key
+}
+
+#[test]
+fn wake_on_idle_cpu_respects_ready_priority_and_fifo() {
+    for priority in [20, 100] {
+        let mut sched = PriorityScheduler::new(1);
+        let first = register(&mut sched, 1, 20, VcpuState::Ready);
+        let waking = register(&mut sched, 2, priority, VcpuState::Blocked);
+
+        assert_eq!(
+            sched.wake_vcpu(waking).unwrap(),
+            SchedDecision::Preempt {
+                from: None,
+                to: first
+            }
+        );
+        assert_eq!(sched.vcpu_state(waking), Some(VcpuState::Ready));
+        assert_eq!(sched.preempt_count(0), 0);
+        sched.block_vcpu(first).unwrap();
+        assert_eq!(sched.current_vcpu(0), Some(waking));
+        assert_eq!(sched.block_vcpu(waking).unwrap(), SchedDecision::Idle);
+    }
+}
+
+#[test]
+fn online_considers_a_new_higher_priority_ready_vcpu() {
+    let mut sched = PriorityScheduler::new(1);
+    let low = register(&mut sched, 1, 180, VcpuState::Ready);
+    sched.schedule_next(0);
+    let mid = register(&mut sched, 2, 100, VcpuState::Halted);
+    let high = register(&mut sched, 3, 20, VcpuState::Ready);
+    assert_eq!(
+        sched.online_vcpu(mid).unwrap(),
+        SchedDecision::Preempt {
+            from: Some(low),
+            to: high
+        }
+    );
+    assert_eq!(sched.preempt_count(0), 1);
+    assert_eq!(sched.vcpu_state(mid), Some(VcpuState::Ready));
+    assert_eq!(sched.vcpu_state(low), Some(VcpuState::Ready));
+    sched.block_vcpu(high).unwrap();
+    assert_eq!(sched.current_vcpu(0), Some(mid));
+}
+
 #[test]
 fn priority_preemption_and_fault_containment() {
     let mut sched = PriorityScheduler::new(4);
@@ -257,7 +316,9 @@ fn faulted_vcpu_cannot_be_resurrected_and_online_restarts_halted() {
         sched.schedule_next(0),
         SchedDecision::Preempt { from: None, to: v0 }
     );
-    // Normal wake_vcpu must NOT wake a Halted (CPU_OFF) vCPU.
+    // A late block request must not make an offline vCPU eligible for a normal wake.
+    sched.block_vcpu(v1).unwrap();
+    assert_eq!(sched.vcpu_state(v1), Some(VcpuState::Halted));
     assert_eq!(
         sched.wake_vcpu(v1).unwrap(),
         SchedDecision::KeepRunning(Some(v0))

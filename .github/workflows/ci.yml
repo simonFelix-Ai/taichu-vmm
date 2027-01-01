@@ -25,7 +25,16 @@ jobs:
           bash -n scripts/rollback_studio.sh
 
       - name: Verify Studio update signatures, offline fallback and rollback
-        run: python3 scripts/test_studio_update.py
+        run: |
+          python3 -B scripts/test_studio_update.py
+          python3 -B scripts/test_launchers.py
+
+      - name: Replay QEMU and RK3588 transcripts and verify latency statistics
+        run: |
+          python3 -B scripts/qemu/test_runners.py
+          python3 -B -m unittest discover -s scripts/board -p 'test_*.py'
+          gcc -std=c11 -O2 -Wall -Wextra -Werror scripts/board/test_latency_stats.c -o "$RUNNER_TEMP/test_latency_stats"
+          "$RUNNER_TEMP/test_latency_stats"
 
       - name: Build air-gap SDK Docker image
         run: ./scripts/docker-env.sh build
@@ -35,6 +44,12 @@ jobs:
 
       - name: Verify bare-metal kernel build & QEMU EL2 boot offline (--network none)
         run: ./scripts/docker-env.sh qemu
+
+      - name: Verify EL2 mappings, IPA widths and RK3588 snapshot bounds offline
+        run: |
+          ./scripts/docker-env.sh exec --offline python3 -B scripts/qemu/test_el2_mmu.py
+          ./scripts/docker-env.sh exec --offline python3 -B scripts/qemu/test_timer_ppi.py --build
+          ./scripts/docker-env.sh exec --offline python3 -B scripts/build/test_rk3588_snapshot.py
 
       - name: Validate and export the public example without Studio
         run: ./scripts/docker-env.sh exec --offline cargo run --locked --offline -p taichu-config --example config

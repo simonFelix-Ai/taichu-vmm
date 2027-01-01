@@ -16,6 +16,8 @@ cd taichu-vmm
 
 Open [Studio](http://127.0.0.1:8080). Studio runs on the host with your serial and network permissions. For offline installation, place the verified executable at `out/bin/taichu-studio` and make it executable. See the [evaluation terms](COMMERCIAL_LICENSE.md). Docker handles compilation, DTB export and QEMU simulation.
 
+Use `TAICHU_OFFLINE=1 ./scripts/start_studio.sh` to skip update checks and use a verified cache or local executable. Prepare SDK images and guest dependencies before going offline. This setting also prevents automatic image builds and dependency downloads during normal builds and packaging. An explicit SDK image build can still require network access.
+
 ### Build and configure VMM independently
 
 Start Docker in the cloned repository. The first command builds the SDK image online. Studio is optional.

@@ -9,6 +9,8 @@ use crate::{HyperSystemConfig, MemAttr, VmConfig, PAGE_SIZE_4K};
 
 // Shared by the boot presets, EL2 admission and runtime slot replacement.
 pub const EL2_RAM_START: u64 = 0x4000_0000;
+/// Physical base of the raw kernel, matching taichu-kernel/aarch64-qemu.ld.
+pub const EL2_IMAGE_BASE: u64 = 0x4020_0000;
 pub const DUAL_SHARED_BASE: u64 = 0x7000_0000;
 pub const SHARED_SIZE: u64 = 0x0020_0000;
 pub const RTOS_SLOT_BASE: u64 = 0x7200_0000;
@@ -147,6 +149,16 @@ impl KernelProfile {
                 || !payload(rtos, r.kernel_load_pa, r.kernel_entry_ipa, r.kernel_size)
             {
                 return Err("dual OS payload outside private RAM or inconsistent IPA");
+            }
+            // The loader writes all three payloads before Linux starts. Each
+            // end is bounded by its private RAM bank in the checks above.
+            let kernel = l.kernel_load_pa..l.kernel_load_pa + l.kernel_size;
+            let dtb = l.dtb_load_pa..l.dtb_load_pa + l.dtb_size;
+            let ramdisk = l.ramdisk_load_pa..l.ramdisk_load_pa + l.ramdisk_size;
+            for (a, b) in [(&kernel, &dtb), (&kernel, &ramdisk), (&dtb, &ramdisk)] {
+                if a.start < b.end && b.start < a.end {
+                    return Err("overlapping Linux boot payload reservations");
+                }
             }
         }
         let is_ram = |start, size| {

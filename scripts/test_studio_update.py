@@ -31,7 +31,8 @@ class Updates(unittest.TestCase):
         self.release(u.BASE)
         bootstrap = self.root / "bootstrap"
         bootstrap.write_bytes(self.files[f"{u.DOWNLOAD}/{u.BASE}/studio-update.json"])
-        for mock in (patch.multiple(u, CACHE=self.cache, HERE=self.root, BOOTSTRAP=bootstrap,
+        for mock in (patch.dict(u.os.environ, {"TAICHU_OFFLINE": "0"}),
+                     patch.multiple(u, CACHE=self.cache, HERE=self.root, BOOTSTRAP=bootstrap,
                                     fetch=self.fetch), patch.object(u.time, "time", lambda: self.clock)):
             mock.start()
             self.addCleanup(mock.stop)
@@ -134,6 +135,34 @@ class Updates(unittest.TestCase):
         self.assertEqual(self.run_update(), u.BASE)
         with self.assertRaises(ValueError):
             self.run_update(rollback=True)
+
+    def test_explicit_offline_never_bootstraps_or_polls(self):
+        with patch.dict(u.os.environ, {"TAICHU_OFFLINE": "1"}):
+            with self.assertRaisesRegex(ValueError, "TAICHU_STUDIO_BIN"):
+                self.run_update()
+            self.assertFalse(self.requests)
+        self.assertEqual(self.run_update(), u.BASE)
+        self.release("studio-v0.2.0")
+        self.clock += 86400
+        self.requests.clear()
+        with patch.dict(u.os.environ, {"TAICHU_OFFLINE": "1"}):
+            self.assertEqual(self.run_update(), u.BASE)
+            self.assertFalse(self.requests)
+        # An offline launch must leave the next online update due.
+        self.assertEqual(self.run_update(), "studio-v0.2.0")
+
+    def test_explicit_offline_uses_verified_fallback(self):
+        self.assertEqual(self.run_update(), u.BASE)
+        tag = "studio-v0.2.0"
+        self.release(tag)
+        self.clock += 86400
+        self.assertEqual(self.run_update(), tag)
+        (self.cache / tag / u.NAME).write_bytes(b"corrupt")
+        self.clock += 86400
+        self.requests.clear()
+        with patch.dict(u.os.environ, {"TAICHU_OFFLINE": "1"}):
+            self.assertEqual(self.run_update(), u.BASE)
+            self.assertFalse(self.requests)
 
 
 if __name__ == "__main__":

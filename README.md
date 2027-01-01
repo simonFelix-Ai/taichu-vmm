@@ -21,7 +21,7 @@ cd taichu-vmm
 ./scripts/start_studio.sh
 ```
 
-启动时每 24 小时最多检查一次更新。断网或更新失败时继续使用已验证的缓存。需要回退时，停止 Studio，运行 `./scripts/rollback_studio.sh` 后重新启动。详见[更新与回退](docs/USER_GUIDE.md#41-启动-http-服务器)。
+启动时每 24 小时最多检查一次更新。断网或更新失败时继续使用已验证的缓存。若要跳过联网检查，可用 `TAICHU_OFFLINE=1 ./scripts/start_studio.sh`，请提前准备已验证的缓存或本地程序。需要回退时，停止 Studio，运行 `./scripts/rollback_studio.sh` 后重新启动。详见[更新与回退](docs/USER_GUIDE.md#41-启动-http-服务器)。
 
 打开[本地工作台](http://127.0.0.1:8080)。无外网环境可将已校验的程序安装到 `out/bin/taichu-studio` 并赋予执行权限。Studio 使用当前用户的串口和网络权限，试用范围见[授权说明](COMMERCIAL_LICENSE.md)。编译、导出 DTB 和 QEMU 仿真使用 Docker。
 

@@ -93,6 +93,41 @@ pub struct HardwarePlatform {
     pub vdev_bus_size: u64,
 }
 
+impl HardwarePlatform {
+    pub const DEFAULT_ECAM_BASE: u64 = 0xb000_0000;
+    pub const DEFAULT_ECAM_SIZE: u64 = 0x0100_0000;
+
+    /// Guest ECAM base and length for VMs with PCI or IVSHMEM endpoints.
+    pub fn virtual_ecam(&self) -> (u64, u64) {
+        self.pci_ranges
+            .first()
+            .map_or((Self::DEFAULT_ECAM_BASE, Self::DEFAULT_ECAM_SIZE), |r| {
+                (r.cfg_base, r.cfg_size.max(0x10_0000))
+            })
+    }
+
+    /// Guest base and length of the contiguous 32-bit IVSHMEM doorbell BARs.
+    /// Keep the legacy guest address when the ECAM host has no suitable space.
+    pub fn ivshmem_bar0_window(&self, mounts: usize) -> (u64, u64) {
+        let size = (mounts as u64).saturating_mul(IvshmemChannelConfig::BAR0_SIZE);
+        let bar = self.pci_ranges.first().and_then(|host| {
+            host.bar_spaces.iter().find(|bar| {
+                bar.attr == MemAttr::Device
+                    && !bar.read_only
+                    && bar.guest_ipa != 0
+                    && bar.guest_ipa % PAGE_SIZE_4K == 0
+                    && bar.size >= size
+                    && bar.host_end().is_some()
+                    && bar.guest_end().is_some_and(|end| end <= 1u64 << 32)
+            })
+        });
+        (
+            bar.map_or(IvshmemChannelConfig::bar0_base(0), |b| b.guest_ipa),
+            size,
+        )
+    }
+}
+
 impl Default for HardwarePlatform {
     fn default() -> Self {
         Self {
@@ -348,6 +383,27 @@ pub struct SysRegAcl {
     pub cache_value: u64,
 }
 
+impl SysRegAcl {
+    /// Exclusive page boundary after an 8-byte register access.
+    #[inline]
+    pub(crate) fn page_end(addr: u64) -> Option<u64> {
+        let last_page = addr.checked_add(7)? & !(PAGE_SIZE_4K - 1);
+        last_page.checked_add(PAGE_SIZE_4K)
+    }
+
+    /// Base and length of the single Vsyscfg window covering all 8-byte accesses.
+    /// Returns None for empty rules or an unrepresentable exclusive end.
+    pub fn mmio_window<'a>(rules: impl IntoIterator<Item = &'a Self>) -> Option<(u64, u64)> {
+        let mut addresses = rules.into_iter().map(|rule| rule.reg_addr);
+        let first = addresses.next()?;
+        let (low, high) = addresses.fold((first, first), |(lo, hi), addr| {
+            (lo.min(addr), hi.max(addr))
+        });
+        let base = low & !(PAGE_SIZE_4K - 1);
+        Some((base, Self::page_end(high)? - base))
+    }
+}
+
 /// PCIe endpoint device passed through to a VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
@@ -380,6 +436,21 @@ pub struct VirtioDeviceConfig {
     pub mmio_base: Option<u64>,
     pub irq: Option<u32>,
     pub mac_addr: Option<String>,
+}
+
+impl VirtioDeviceConfig {
+    /// Length of the register window trapped by the VirtIO MMIO device model.
+    pub const MMIO_SIZE: u64 = 0x200;
+
+    pub(crate) fn default_mmio_base(index: usize) -> u64 {
+        0x0a00_0000u64.saturating_add((index as u64).saturating_mul(PAGE_SIZE_4K))
+    }
+
+    /// Guest address used by both the validator and the runtime device bus.
+    pub fn effective_mmio_base(&self, index: usize) -> u64 {
+        self.mmio_base
+            .unwrap_or_else(|| Self::default_mmio_base(index))
+    }
 }
 
 /// Guest OS boot images and command-line metadata.
@@ -423,6 +494,41 @@ pub struct VmConfig {
     pub os_images: VmOsImages,
 }
 
+impl VmConfig {
+    /// Name, guest base and effective size of each fixed virtual device.
+    /// Keep the size intact so the caller can detect an overflowing end.
+    #[inline]
+    pub(crate) fn fixed_mmio_windows(
+        &self,
+        platform: &HardwarePlatform,
+        channels: &[IvshmemChannelConfig],
+        default_acls: &[SysRegAcl],
+    ) -> impl Iterator<Item = (&'static str, u64, u64)> {
+        let mounts = channels.iter().filter(|ch| ch.has_peer(&self.name)).count();
+        let gic = &platform.gic;
+        let uart = platform.uart.base_addr;
+        let (ecam, size) = platform.virtual_ecam();
+        let device_acls = self
+            .passthrough_devices
+            .iter()
+            .flat_map(|dev| &dev.sys_reg_acls);
+        let syscfg = SysRegAcl::mmio_window(default_acls.iter().chain(device_acls));
+        [
+            (gic.gicd_size != 0).then_some(("vGICD", gic.gicd_base, gic.gicd_size)),
+            (gic.gicr_size != 0).then_some(("vGICR", gic.gicr_base, gic.gicr_size)),
+            syscfg.map(|(base, size)| ("Vsyscfg", base, size)),
+            self.virtual_pl011.then_some(("vPL011", uart, PAGE_SIZE_4K)),
+            (mounts > 0 || !self.pci_devices.is_empty()).then_some(("vPCI ECAM", ecam, size)),
+            (mounts > 0).then(|| {
+                let (base, size) = platform.ivshmem_bar0_window(mounts);
+                ("IVSHMEM BAR0", base, size)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 impl Default for VmConfig {
     fn default() -> Self {
         Self {
@@ -464,6 +570,53 @@ pub struct IvshmemChannelConfig {
     pub phys_addr: u64,
     pub size: u64,
     pub peers: Vec<IvshmemPeer>,
+}
+
+impl IvshmemChannelConfig {
+    pub const BAR0_SIZE: u64 = PAGE_SIZE_4K;
+    /// Largest power-of-two BAR capacity representable by the vPCI size mask.
+    pub const MAX_BAR2_SIZE: u64 = 1 << 31;
+
+    /// Mounted channels must start on the boundary advertised by their PCI BAR2.
+    /// Detached storage needs only page alignment. Oversized BARs are rejected separately.
+    pub fn bar2_alignment(&self) -> u64 {
+        if self.peers.is_empty() {
+            PAGE_SIZE_4K
+        } else {
+            self.size
+                .clamp(PAGE_SIZE_4K, Self::MAX_BAR2_SIZE)
+                .next_power_of_two()
+        }
+    }
+
+    /// The PCI size mask reserves a power-of-two guest window. Physical
+    /// backing and Stage-2 mappings still cover exactly `size` bytes.
+    pub(crate) fn bar2_window_size(&self) -> u64 {
+        if self.peers.is_empty() {
+            self.size
+        } else {
+            self.size.max(self.bar2_alignment())
+        }
+    }
+
+    /// Default doorbell address by mount index when the host has no BAR space.
+    pub fn bar0_base(index: usize) -> u64 {
+        0xb100_0000u64.saturating_add((index as u64).saturating_mul(Self::BAR0_SIZE))
+    }
+
+    pub(crate) fn has_peer(&self, vm_name: &str) -> bool {
+        self.peers.iter().any(|p| p.vm_name == vm_name)
+    }
+
+    /// Explicit shared backing is identity-mapped in each participating VM.
+    /// Address zero is an unresolved allocation request in the configuration.
+    pub(crate) fn peer_ipa_range(&self, vm_name: &str) -> Option<(u64, u64)> {
+        if self.phys_addr == 0 || self.size == 0 || !self.has_peer(vm_name) {
+            return None;
+        }
+        let end = self.phys_addr.checked_add(self.bar2_window_size())?;
+        Some((self.phys_addr, end))
+    }
 }
 
 /// Diagnostic severity emitted by the static safety validator.

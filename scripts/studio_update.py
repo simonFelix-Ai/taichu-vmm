@@ -158,8 +158,12 @@ def resolve(work, rollback):
             current, previous, binary = previous, None, fallback
             print(f"Restored {current}. Skipping {state['blocked']}.", file=sys.stderr)
 
+    offline = os.environ.get("TAICHU_OFFLINE") == "1"
+    if offline and not binary:
+        raise ValueError("No verified Studio cache offline. Set TAICHU_STUDIO_BIN "
+                         "or install an executable at out/bin/taichu-studio.")
     now = int(time.time())
-    if not rollback and (not binary or not 0 <= now - last < 86400):
+    if not offline and not rollback and (not binary or not 0 <= now - last < 86400):
         state["checked"] = now
         try:
             tag = latest(work, 6 if binary else 30)

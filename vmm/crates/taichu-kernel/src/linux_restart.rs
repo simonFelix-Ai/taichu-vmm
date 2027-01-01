@@ -7,16 +7,14 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use taichu_arch::context::TrapFrame;
 use taichu_arch::sysreg::{clean_data_to_poc, ic_iallu};
 use taichu_arch::timer::{read_cntfrq_hz, read_cntpct};
-use taichu_arch::{VcpuId, VmId};
+use taichu_arch::VcpuId;
 use taichu_config::{boot, HyperSystemConfig, VmOsImages};
 use taichu_core::VcpuKey;
 
+use crate::linux_cpu::{self, BSP, SECONDARY, SECONDARY_PARKED, VM};
 use crate::{console, install_guest_context, kprintln, lifecycle, send_kick_mask};
 use crate::{HYPERVISOR_STATE, PCPU_VM_ID};
 
-pub const BSP: usize = 0;
-pub const SECONDARY: usize = 1;
-pub const VM: VmId = VmId::new(1);
 // Covers the Image, DTB and initrd at their documented load addresses.
 const BOOT_START: u64 = boot::LINUX_IMAGE_BASE;
 const BOOT_END: u64 = BOOT_START + boot::SNAPSHOT_SIZE;
@@ -24,8 +22,6 @@ const SAVED: u64 = boot::SNAPSHOT_BASE;
 const SHM: u64 = boot::DUAL_SHARED_BASE;
 const SHM_BYTES: usize = boot::SHARED_SIZE as usize;
 static RESET: AtomicBool = AtomicBool::new(false);
-static PARKED: AtomicBool = AtomicBool::new(false);
-static START: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // Preserve the snapshot offsets used by the board loader, but never copy the
@@ -73,37 +69,6 @@ pub fn prepare(config: &HyperSystemConfig) -> Option<HyperSystemConfig> {
     Some(linux)
 }
 
-pub fn park_secondary(frame: &mut TrapFrame) {
-    lifecycle::retire_guest(SECONDARY, VM);
-    *frame = lifecycle::idle_frame();
-    PARKED.store(true, Ordering::Release);
-    // Also wake an idle BSP if the acknowledgement arrived after its timeout.
-    if pending() {
-        send_kick_mask(1 << BSP, SECONDARY);
-    }
-}
-
-pub fn cpu_on() {
-    START.store(true, Ordering::Release);
-    send_kick_mask(1 << SECONDARY, BSP);
-}
-
-pub fn start_secondary(frame: &mut TrapFrame) {
-    let mut guard = HYPERVISOR_STATE.lock();
-    if RESET.load(Ordering::Acquire) || !START.swap(false, Ordering::AcqRel) {
-        return;
-    }
-    PARKED.store(false, Ordering::Release);
-    let state = guard.as_mut().expect("runtime installed");
-    let vm = state.partitions.get(VM).expect("Linux exists");
-    let vcpu = &vm.vcpus[SECONDARY];
-    lifecycle::reset_private_registers();
-    ic_iallu();
-    install_guest_context(vcpu, &vm.stage2, &state.alloc);
-    *frame = vcpu.trap_frame;
-    PCPU_VM_ID[SECONDARY].store(VM.as_usize(), Ordering::Release);
-}
-
 pub fn pending() -> bool {
     RESET.load(Ordering::Acquire)
 }
@@ -119,7 +84,7 @@ pub fn request(cpu: usize, frame: &mut TrapFrame) {
         RESET.store(true, Ordering::Release);
     }
     if cpu == SECONDARY {
-        park_secondary(frame);
+        linux_cpu::park(cpu, frame);
     } else {
         restart(frame);
     }
@@ -127,9 +92,8 @@ pub fn request(cpu: usize, frame: &mut TrapFrame) {
 
 pub fn restart(frame: &mut TrapFrame) {
     let begin = read_cntpct();
-    START.store(false, Ordering::Release);
     send_kick_mask(1 << SECONDARY, BSP);
-    while !PARKED.load(Ordering::Acquire) {
+    while !SECONDARY_PARKED.load(Ordering::Acquire) {
         if read_cntpct().wrapping_sub(begin) >= read_cntfrq_hz() {
             kprintln!("[LINUX-RESET] secondary quiesce timed out");
             lifecycle::retire_guest(BSP, VM);

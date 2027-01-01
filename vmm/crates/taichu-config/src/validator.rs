@@ -7,8 +7,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::schema::{
-    parse_bdf, Diagnostic, GicVersion, HyperSystemConfig, MemoryRegion, Severity, SysRegAcl,
-    ValidationReport, GIC_MAX_INTID, GIC_PPI_BASE, GIC_SPI_BASE, PAGE_SIZE_4K,
+    parse_bdf, Diagnostic, GicVersion, HyperSystemConfig, IvshmemChannelConfig, MemoryRegion,
+    Severity, SysRegAcl, ValidationReport, VirtioDeviceConfig, GIC_MAX_INTID, GIC_PPI_BASE,
+    GIC_SPI_BASE, PAGE_SIZE_4K,
 };
 
 #[derive(Clone, Copy)]
@@ -16,6 +17,8 @@ enum SpanRef {
     Hypervisor(u32),
     VmRam(u32, u32),
     VmMmio(u32, u32, u32),
+    VmVirtio(u32, u32),
+    VmFixed(u32, &'static str),
     Ivshmem(u32),
 }
 
@@ -40,6 +43,14 @@ impl SpanRef {
                     vm.name, vm.passthrough_devices[dev_idx as usize].name
                 )
             }
+            Self::VmVirtio(vm_idx, dev_idx) => {
+                let vm = &cfg.vms[vm_idx as usize];
+                format!(
+                    "vm:{}:virtio:{}",
+                    vm.name, vm.virtio_devices[dev_idx as usize].name
+                )
+            }
+            Self::VmFixed(vm_idx, name) => format!("vm:{}:{name}", cfg.vms[vm_idx as usize].name),
             Self::Ivshmem(ch_idx) => {
                 format!("ivshmem:{}", cfg.ivshmem_channels[ch_idx as usize].name)
             }
@@ -62,15 +73,7 @@ impl SpanRef {
                     dev.name, dev.mmio_regions[mmio_idx as usize].name
                 )
             }
-            Self::Hypervisor(idx) => {
-                format!(
-                    "hypervisor:{}",
-                    cfg.hypervisor_reserved_ram[idx as usize].name
-                )
-            }
-            Self::Ivshmem(ch_idx) => {
-                format!("ivshmem:{}", cfg.ivshmem_channels[ch_idx as usize].name)
-            }
+            _ => self.owner_label(cfg),
         }
     }
 
@@ -82,6 +85,10 @@ impl SpanRef {
             Self::VmMmio(vm_idx, dev_idx, mmio_idx) => {
                 format!("vms[{vm_idx}].passthrough_devices[{dev_idx}].mmio_regions[{mmio_idx}]")
             }
+            Self::VmVirtio(vm_idx, dev_idx) => {
+                format!("vms[{vm_idx}].virtio_devices[{dev_idx}].mmio_base")
+            }
+            Self::VmFixed(vm_idx, _) => format!("vms[{vm_idx}]"),
             Self::Ivshmem(ch_idx) => format!("ivshmem_channels[{ch_idx}].phys_addr"),
         }
     }
@@ -359,7 +366,11 @@ fn check_span_overlaps(
             push_err(
                 diags,
                 code,
-                b.owner.path(),
+                if matches!(b.owner, SpanRef::VmFixed(..)) {
+                    a.owner.path()
+                } else {
+                    b.owner.path()
+                },
                 format!(
                     "{kind} overlap between {a_lbl} [0x{:x}..0x{:x}) and {b_lbl} [0x{:x}..0x{:x})",
                     a.start, a.end, b.start, b.end
@@ -639,6 +650,17 @@ fn validate_sys_reg_acl_list(
                 ),
                 "Align CRU/PMUCRU register addresses to 4-byte boundaries.",
             );
+        } else if SysRegAcl::page_end(acl.reg_addr).is_none() {
+            push_err(
+                diags,
+                "VDEV_MMIO_OVERFLOW",
+                make_path(idx),
+                format!(
+                    "SysRegAcl '{}' requires a Vsyscfg window beyond u64",
+                    acl.name
+                ),
+                "Leave room for the 8-byte access and its last complete MMIO page.",
+            );
         }
         if (acl.set_only_mask & acl.clear_only_mask) != 0 {
             push_err(
@@ -711,6 +733,15 @@ fn validate_vm_identities_and_cpus<'a>(
     let mut high_cores: BTreeMap<u32, (usize, bool)> = BTreeMap::new();
 
     for (vm_idx, vm) in cfg.vms.iter().enumerate() {
+        if vm.id == u16::MAX {
+            push_err(
+                diags,
+                "VM_ID_OUT_OF_RANGE",
+                format!("vms[{vm_idx}].id"),
+                "VM ID 65535 cannot be converted to a one-based runtime VMID",
+                "Choose a unique VM ID in 0..=65534.",
+            );
+        }
         if vm.id < 128 {
             let bit = 1u128 << vm.id;
             if (low_id_mask & bit) != 0 {
@@ -909,14 +940,6 @@ fn validate_physical_and_guest_memory(cfg: &HyperSystemConfig, diags: &mut Vec<D
             );
         }
 
-        // Fast-path disjointness tracker: RAM and MMIO sets are frequently each sorted and
-        // occupy disjoint address bands (e.g. MMIO < 0x4000_0000 <= RAM). Only fall back to
-        // full sort-and-sweep when either set is unsorted/overlapping or their bands intersect.
-        let mut ram_min = u64::MAX;
-        let mut ram_prev_end = 0u64;
-        let mut ram_count = 0usize;
-        let mut ipa_needs_full = false;
-
         for (mem_idx, reg) in vm.memory.iter().enumerate() {
             let owner = SpanRef::VmRam(vm_idx as u32, mem_idx as u32);
             if let Some((pa_start, pa_end)) = check_region_alignment(diags, reg, owner, "MEM") {
@@ -944,47 +967,9 @@ fn validate_physical_and_guest_memory(cfg: &HyperSystemConfig, diags: &mut Vec<D
                     }
                 }
             }
-
-            if reg.size > 0 {
-                if let Some(ipa_end) = reg.guest_end() {
-                    if ram_count == 0 {
-                        ram_min = reg.guest_ipa;
-                    } else if reg.guest_ipa < ram_prev_end {
-                        ipa_needs_full = true;
-                    }
-                    ram_prev_end = ipa_end;
-                    ram_count += 1;
-                }
-            }
         }
 
-        let mut mmio_min = u64::MAX;
-        let mut mmio_prev_end = 0u64;
-        let mut mmio_count = 0usize;
-
-        for dev in &vm.passthrough_devices {
-            for mmio in &dev.mmio_regions {
-                if mmio.size > 0 {
-                    if let Some(ipa_end) = mmio.guest_end() {
-                        if mmio_count == 0 {
-                            mmio_min = mmio.guest_ipa;
-                        } else if mmio.guest_ipa < mmio_prev_end {
-                            ipa_needs_full = true;
-                        }
-                        mmio_prev_end = ipa_end;
-                        mmio_count += 1;
-                    }
-                }
-            }
-        }
-
-        let bands_disjoint = ram_count == 0
-            || mmio_count == 0
-            || ram_prev_end <= mmio_min
-            || mmio_prev_end <= ram_min;
-        if ipa_needs_full || !bands_disjoint {
-            check_vm_ipa_overlaps_slow(cfg, vm_idx, diags);
-        }
+        check_vm_ipa_overlaps(cfg, vm_idx, diags);
     }
 
     for ch in &cfg.ivshmem_channels {
@@ -1003,9 +988,32 @@ fn validate_physical_and_guest_memory(cfg: &HyperSystemConfig, diags: &mut Vec<D
     }
 }
 
-#[cold]
-#[inline(never)]
-fn check_vm_ipa_overlaps_slow(cfg: &HyperSystemConfig, vm_idx: usize, diags: &mut Vec<Diagnostic>) {
+/// Adjacent device windows can be checked as one continuous run in either
+/// direction. Only use this pairwise check for small sets. A possible clash
+/// still goes through the full sweep so it reports both original owners.
+#[inline]
+fn disjoint_runs(mut spans: &[CompactSpan]) -> bool {
+    while let Some((first, rest)) = spans.split_first() {
+        spans = rest;
+        let (mut start, mut end) = (first.start, first.end);
+        while let Some((next, rest)) = spans.split_first() {
+            if next.start == end {
+                end = next.end;
+            } else if next.end == start {
+                start = next.start;
+            } else {
+                break;
+            }
+            spans = rest;
+        }
+        if spans.iter().any(|s| s.start < end && start < s.end) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_vm_ipa_overlaps(cfg: &HyperSystemConfig, vm_idx: usize, diags: &mut Vec<Diagnostic>) {
     let vm = &cfg.vms[vm_idx];
     let mut ipa_spans = StackVec::<CompactSpan, 32>::new(EMPTY_SPAN);
     for (mem_idx, reg) in vm.memory.iter().enumerate() {
@@ -1032,13 +1040,61 @@ fn check_vm_ipa_overlaps_slow(cfg: &HyperSystemConfig, vm_idx: usize, diags: &mu
             }
         }
     }
+    for (ch_idx, ch) in cfg.ivshmem_channels.iter().enumerate() {
+        if let Some((start, end)) = ch.peer_ipa_range(&vm.name) {
+            ipa_spans.push(CompactSpan {
+                start,
+                end,
+                owner: SpanRef::Ivshmem(ch_idx as u32),
+            });
+        }
+    }
+    for (name, start, size) in vm.fixed_mmio_windows(
+        &cfg.platform,
+        &cfg.ivshmem_channels,
+        &cfg.default_sys_reg_acl,
+    ) {
+        let owner = SpanRef::VmFixed(vm_idx as u32, name);
+        if let Some(end) = start.checked_add(size) {
+            ipa_spans.push(CompactSpan { start, end, owner });
+        } else {
+            push_err(
+                diags,
+                "VDEV_MMIO_OVERFLOW",
+                owner.path(),
+                format!(
+                    "VM '{}' {name} window (base=0x{start:x}, size=0x{size:x}) overflows u64",
+                    vm.name
+                ),
+                "Leave room for the entire virtual device window, including alignment padding.",
+            );
+        }
+    }
+    for (dev_idx, dev) in vm.virtio_devices.iter().enumerate() {
+        let owner = SpanRef::VmVirtio(vm_idx as u32, dev_idx as u32);
+        let start = dev.effective_mmio_base(dev_idx);
+        if let Some(end) = start.checked_add(VirtioDeviceConfig::MMIO_SIZE) {
+            ipa_spans.push(CompactSpan { start, end, owner });
+        } else {
+            push_err(
+                diags,
+                "VIRTIO_MMIO_OVERFLOW",
+                owner.path(),
+                format!("VirtIO device '{}' register window overflows u64", dev.name),
+                "Choose a base address with room for the complete VirtIO MMIO window.",
+            );
+        }
+    }
+    if ipa_spans.as_slice().len() <= 16 && disjoint_runs(ipa_spans.as_slice()) {
+        return;
+    }
     check_span_overlaps(
         cfg,
         diags,
         ipa_spans.as_mut_slice(),
         "IPA_OVERLAP",
         "Guest IPA",
-        "Adjust guest_ipa addresses within the VM so Stage-2 IPA ranges do not collide.",
+        "Keep guest RAM, passthrough MMIO, shared memory and virtual device windows disjoint.",
         true,
     );
 }
@@ -1558,16 +1614,29 @@ fn validate_ivshmem_and_bdfs<'a>(
                 "Set IVSHMEM size to a non-zero multiple of 4096 bytes.",
             );
         }
-        if ch.phys_addr != 0 && ch.phys_addr & (PAGE_SIZE_4K - 1) != 0 {
+        if !ch.peers.is_empty() && ch.size > IvshmemChannelConfig::MAX_BAR2_SIZE {
+            push_err(
+                diags,
+                "IVSHMEM_BAR2_TOO_LARGE",
+                format!("ivshmem_channels[{ch_idx}].size"),
+                format!(
+                    "IVSHMEM channel '{}' exceeds the 2 GiB PCI BAR2 limit",
+                    ch.name
+                ),
+                "Use at most 2 GiB per mounted channel.",
+            );
+        }
+        let alignment = ch.bar2_alignment();
+        if ch.phys_addr & (alignment - 1) != 0 {
             push_err(
                 diags,
                 "IVSHMEM_UNALIGNED_PA",
                 format!("ivshmem_channels[{ch_idx}].phys_addr"),
                 format!(
-                    "IVSHMEM channel '{}' phys_addr 0x{:x} is not 4 KiB aligned",
+                    "IVSHMEM channel '{}' phys_addr 0x{:x} requires 0x{alignment:x} alignment",
                     ch.name, ch.phys_addr
                 ),
-                "Align IVSHMEM phys_addr to a 4096-byte boundary (or set 0 for auto).",
+                "Use a page-aligned address matching the mounted PCI BAR2 size mask, or 0 for automatic allocation.",
             );
         }
         if ch.phys_addr != 0 && ch.phys_addr.checked_add(ch.size).is_none() {
@@ -1580,6 +1649,17 @@ fn validate_ivshmem_and_bdfs<'a>(
                     ch.name, ch.phys_addr, ch.size
                 ),
                 "Choose a valid 4 KiB-aligned phys_addr and size that fit within 64 bits.",
+            );
+        } else if ch.phys_addr.checked_add(ch.bar2_window_size()).is_none() {
+            push_err(
+                diags,
+                "IVSHMEM_BAR2_OVERFLOW",
+                format!("ivshmem_channels[{ch_idx}].phys_addr"),
+                format!(
+                    "IVSHMEM channel '{}' PCI BAR2 window overflows u64",
+                    ch.name
+                ),
+                "Choose a lower aligned address with room for the full power-of-two PCI window.",
             );
         }
 
@@ -1677,6 +1757,44 @@ fn validate_ivshmem_and_bdfs<'a>(
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disjoint_runs_agree_with_pairwise_half_open_intersections() {
+        // All ordered 4-tuples of nonempty intervals on six boundaries,
+        // including reversed runs, duplicates, gaps and contained windows.
+        let intervals: Vec<_> = (0..5)
+            .flat_map(|start| {
+                ((start + 1)..=5).map(move |end| CompactSpan {
+                    start,
+                    end,
+                    ..EMPTY_SPAN
+                })
+            })
+            .collect();
+        for mut case in 0..intervals.len().pow(4) {
+            let mut spans = [EMPTY_SPAN; 4];
+            for span in &mut spans {
+                *span = intervals[case % intervals.len()];
+                case /= intervals.len();
+            }
+            let expected = spans.iter().enumerate().all(|(i, a)| {
+                spans[..i]
+                    .iter()
+                    .all(|b| a.start.max(b.start) >= a.end.min(b.end))
+            });
+            assert_eq!(
+                disjoint_runs(&spans),
+                expected,
+                "{:?}",
+                spans.map(|s| (s.start, s.end))
+            );
         }
     }
 }

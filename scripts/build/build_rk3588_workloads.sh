@@ -11,6 +11,10 @@ model_rev=9217f5db79a29953eb74d5343926648285ec7e67
 model_sha=74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
 model="$out/qwen.gguf"
 if ! echo "$model_sha  $model" | sha256sum --check --status; then
+    if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+        echo "Offline mode requires a verified local model at $model" >&2
+        exit 1
+    fi
     curl --fail --location --silent --show-error --continue-at - --retry 2 \
         --connect-timeout 20 --max-time 900 \
         "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/$model_rev/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
@@ -23,6 +27,10 @@ if [[ "${TAICHU_SDK_IN_CONTAINER:-0}" != "1" ]] || ! command -v aarch64-linux-gn
    ! command -v cargo >/dev/null || ! command -v cpio >/dev/null || ! command -v fdtput >/dev/null; then
     image=taichu-rk3588-workloads:local
     if ! docker image inspect "$image" >/dev/null 2>&1; then
+        if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+            echo "Offline mode requires a local $image image" >&2
+            exit 1
+        fi
         sdk="${TAICHU_SDK_IMAGE:-taichu-sdk:latest}"
         docker build --build-arg "TAICHU_WORKLOADS_BASE=$sdk" -t "$image" - <<'DOCKERFILE'
 ARG TAICHU_WORKLOADS_BASE
@@ -30,7 +38,11 @@ FROM ${TAICHU_WORKLOADS_BASE}
 RUN apt-get update -qq && apt-get install -y --no-install-recommends cmake g++-aarch64-linux-gnu && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     fi
-    exec docker run --rm -v "$PWD:/workspace" -w /workspace "$image" \
+    net_flags=()
+    if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+        net_flags=(--network none --pull=never -e TAICHU_OFFLINE=1 -e CARGO_NET_OFFLINE=true)
+    fi
+    exec docker run --rm "${net_flags[@]}" -v "$PWD:/workspace" -w /workspace "$image" \
         bash scripts/build/build_rk3588_workloads.sh
 fi
 
@@ -42,6 +54,10 @@ source="$out/llama-src"
 build="$out/llama-build-$tag"
 if [[ ! -x "$build/bin/llama-bench" ]]; then
     if [[ ! -d "$source/.git" ]]; then
+        if [[ "${TAICHU_OFFLINE:-}" == 1 ]]; then
+            echo "Offline mode requires cached llama.cpp sources in $source" >&2
+            exit 1
+        fi
         GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --single-branch --branch "$tag" \
             https://github.com/ggml-org/llama.cpp.git "$source"
     fi
